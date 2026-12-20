@@ -103,6 +103,8 @@ public class HookMain implements IXposedHookLoadPackage {
     private static TextView sOverlayView = null;
     /** 无悬浮窗权限时降级为 Toast 提示 */
     private static volatile boolean sOverlayFailed = false;
+    /** 初始化只跑一次：防止京东启动流程里 onCreate 触发多次导致重复建窗 */
+    private static volatile boolean sInitDone = false;
 
     /** UA 里兜底提取 build / clientVersion 用 */
     private static final Pattern P_APP_BUILD = Pattern.compile("appBuild/(\\d{5,8})");
@@ -165,11 +167,15 @@ public class HookMain implements IXposedHookLoadPackage {
                         @Override
                         protected void afterHookedMethod(MethodHookParam param) {
                             sAppContext = (Context) param.thisObject;
-                            // 主进程创建悬浮窗，实时展示采集进度
-                            if (sIsMain && sAppContext != null) {
+                            // 主进程创建悬浮窗，实时展示采集进度（只初始化一次）
+                            if (sIsMain && sAppContext != null && !sInitDone) {
+                                sInitDone = true;
                                 initOverlay(sAppContext);
                                 // 参考 JDCK.dylib：设备参数本地合成（uuid 随机生成并持久化）
                                 initDeviceParams(sAppContext);
+                                // pt_key 藏在 WebView 的 cookie 库里（App 登录后同步给 H5），
+                                // 启动后定时拉取，拿到 pt_key 为止
+                                scheduleCookiePulls();
                             }
                         }
                     });
@@ -218,6 +224,8 @@ public class HookMain implements IXposedHookLoadPackage {
                     lp.gravity = Gravity.TOP | Gravity.START;
                     lp.x = 40;
                     lp.y = 300;
+                    // 关闭窗口动画：部分 ROM 上高频拖动会留残影/出现多个幻影窗口
+                    lp.windowAnimations = 0;
 
                     // 参考 JDCK.dylib 的 onPan: 悬浮球，支持拖动
                     final WindowManager finalWm = wm;
@@ -779,7 +787,8 @@ public class HookMain implements IXposedHookLoadPackage {
         try {
             CookieManager cm = CookieManager.getInstance();
             if (cm == null) return;
-            String[] urls = {"https://m.jd.com/", "https://h5.m.jd.com/"};
+            String[] urls = {"https://m.jd.com/", "https://h5.m.jd.com/",
+                    "https://api.m.jd.com/", "https://wq.jd.com/"};
             for (String u : urls) {
                 String ck = null;
                 try {
@@ -794,6 +803,33 @@ public class HookMain implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             log("拉取 WebView cookie 失败: " + t);
         }
+    }
+
+    /**
+     * 启动后定时拉 cookie 库（每 10 秒一次，最多 12 次，拿到 pt_key 即停）。
+     * pt_key 在登录后由京东同步进 WebView cookie 库，不开 H5 页面时只能主动拉。
+     */
+    private static void scheduleCookiePulls() {
+        final Runnable[] holder = new Runnable[1];
+        final int[] attempt = {0};
+        holder[0] = new Runnable() {
+            @Override
+            public void run() {
+                pullWebCookies();
+                if (sFields.containsKey(F_PT_KEY)) {
+                    log("定时拉取 cookie：已拿到 pt_key，停止");
+                    return;
+                }
+                if (attempt[0]++ < 12) {
+                    new Handler(Looper.getMainLooper())
+                            .postDelayed(holder[0], 10000);
+                } else {
+                    log("定时拉取 cookie：已达上限，等 WebView 打开后由注入路径兜底");
+                }
+            }
+        };
+        // 3 秒后开始（给 WebView 初始化留时间）
+        new Handler(Looper.getMainLooper()).postDelayed(holder[0], 3000);
     }
 
     /**
