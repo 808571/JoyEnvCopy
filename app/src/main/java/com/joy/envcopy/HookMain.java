@@ -6,6 +6,10 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.AttributeSet;
+import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
+import android.webkit.WebView;
 import android.widget.Toast;
 
 import java.util.Map;
@@ -88,6 +92,15 @@ public class HookMain implements IXposedHookLoadPackage {
      * jdd 开头、100~400 位的凭证串就按前缀分类（jdd01 → wg，其余 → eid）。
      */
     private static final Pattern P_JDD_TOKEN = Pattern.compile("jdd[0-9A-Za-z_\\-]{99,399}");
+    /**
+     * JSON 形态的字段扫描（"d_brand":"Xiaomi" / "uuid":"..." / "wg-sdk-token":"jdd01..."），
+     * 主要吃 JS 桥回传与本地存储里的 JSON。
+     */
+    private static final Pattern P_JSON_KV = Pattern.compile(
+            "(pt_key|pt_pin|uuid|d_brand|d_model|osVersion|os_version|build|clientVersion|client_version"
+                    + "|wg-sdk-token|wgSdkToken|sdkToken|x-api-eid-token|area|lng|lat|unionId)"
+                    + "[\"']?\\s*[:=]\\s*[\"']?([^\"'&;\\s},]+)",
+            Pattern.CASE_INSENSITIVE);
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
@@ -107,6 +120,11 @@ public class HookMain implements IXposedHookLoadPackage {
 
         // 3) SharedPreferences 兜底（pt_key / pt_pin 常落在这里）
         hookSharedPreferences(lpparam);
+
+        // 4) WebView（H5）层：注入 JS + JS 桥。
+        //    参考自 iOS 的 JDCK.dylib：wg-sdk-token 等字段走 H5 的 XHR/fetch，
+        //    不经过 okhttp，必须进到 WebView 的 JS 环境里才能拿到。
+        hookWebView();
     }
 
     // ---------------------------------------------------------------- 上下文
@@ -181,9 +199,10 @@ public class HookMain implements IXposedHookLoadPackage {
                 String name = (String) XposedHelpers.callMethod(body, "name", i);
                 String value = (String) XposedHelpers.callMethod(body, "value", i);
                 putKnown(name, value);
-                // body 字段本身是 JSON，里面可能藏 unionId / wg token
+                // body 字段本身是 JSON，里面可能藏 unionId / wg token / 设备字段
                 scanUnionId(value);
                 scanJdd(value);
+                scanJsonKeys(value);
             }
         } catch (Throwable ignore) {
             // 不是 FormBody：尝试 toString 再扫一遍（多数情况下拿不到有用内容，无害）
@@ -248,6 +267,7 @@ public class HookMain implements IXposedHookLoadPackage {
                                 scanKv((String) val);
                                 scanJdd((String) val);
                                 scanUnionId((String) val);
+                                scanJsonKeys((String) val);
                             }
                         }
                     });
@@ -268,6 +288,7 @@ public class HookMain implements IXposedHookLoadPackage {
                                 scanKv((String) e.getValue());
                                 scanJdd((String) e.getValue());
                                 scanUnionId((String) e.getValue());
+                                scanJsonKeys((String) e.getValue());
                             }
                         }
                     }
@@ -275,6 +296,149 @@ public class HookMain implements IXposedHookLoadPackage {
             });
         } catch (Throwable t) {
             log("hook getAll 失败: " + t);
+        }
+    }
+
+    // ---------------------------------------------------------------- 第四路：WebView（H5）
+
+    /**
+     * WebView 层采集（参考 JDCK.dylib 的抓取路径）：
+     *  1) WebView 构造时挂 JS 桥 jdckBridge
+     *  2) loadUrl 后延迟注入补丁 JS，把 H5 里的 XHR/fetch/beacon 头、体、cookie 回传
+     *  3) 主动从 CookieManager 拉 jd.com 域 cookie
+     */
+    private void hookWebView() {
+        // 1) 各构造函数都挂上 JS 桥
+        Class<?>[][] ctors = {
+                {Context.class},
+                {Context.class, AttributeSet.class},
+                {Context.class, AttributeSet.class, int.class},
+                {Context.class, AttributeSet.class, int.class, int.class},
+        };
+        for (Class<?>[] c : ctors) {
+            try {
+                XposedHelpers.findAndHookConstructor(WebView.class, c, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        final WebView wv = (WebView) param.thisObject;
+                        new Handler(Looper.getMainLooper()).post(new Runnable() {
+                            @Override
+                            public void run() {
+                                try {
+                                    wv.addJavascriptInterface(new JsBridge(), "jdckBridge");
+                                    log("WebView 已挂 JS 桥");
+                                } catch (Throwable t) {
+                                    log("addJavascriptInterface 失败: " + t);
+                                }
+                            }
+                        });
+                    }
+                });
+            } catch (Throwable ignored) {
+                // 某些构造函数在某些系统版本不存在，忽略
+            }
+        }
+        log("WebView 构造 hook 安装完成");
+
+        // 2) loadUrl 后延迟注入（页面加载前后各注一次，SPA 内跳转靠 __jdckPatched 去重）
+        XC_MethodHook injectHook = new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                scheduleInject((WebView) param.thisObject);
+            }
+        };
+        try {
+            XposedHelpers.findAndHookMethod(WebView.class, "loadUrl",
+                    String.class, injectHook);
+        } catch (Throwable t) {
+            log("hook loadUrl(String) 失败: " + t);
+        }
+        try {
+            XposedHelpers.findAndHookMethod(WebView.class, "loadUrl",
+                    String.class, Map.class, injectHook);
+        } catch (Throwable t) {
+            log("hook loadUrl(String,Map) 失败: " + t);
+        }
+    }
+
+    private static void scheduleInject(final WebView wv) {
+        Runnable inject = new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    wv.evaluateJavascript(INJECT_JS, null);
+                } catch (Throwable t) {
+                    log("注入 JS 失败: " + t);
+                }
+                pullWebCookies();
+            }
+        };
+        try {
+            wv.postDelayed(inject, 500);
+            wv.postDelayed(inject, 2500);
+        } catch (Throwable ignored) {
+            // WebView 已销毁等情况，忽略
+        }
+    }
+
+    /** 主动从 WebView 的 Cookie 管理器里拉京东域 cookie */
+    private static void pullWebCookies() {
+        try {
+            CookieManager cm = CookieManager.getInstance();
+            if (cm == null) return;
+            String[] urls = {"https://m.jd.com/", "https://h5.m.jd.com/"};
+            for (String u : urls) {
+                String ck = null;
+                try {
+                    ck = cm.getCookie(u);
+                } catch (Throwable ignored) {
+                }
+                if (ck != null && !ck.isEmpty()) {
+                    scanKv(ck);
+                    scanJdd(ck);
+                }
+            }
+        } catch (Throwable t) {
+            log("拉取 WebView cookie 失败: " + t);
+        }
+    }
+
+    /**
+     * 注入到京东 H5 页面的 JS：补丁 XHR/fetch/sendBeacon，
+     * 把头、体、URL、document.cookie 全部回传给原生桥（原生侧统一解析）。
+     * 只用单引号，方便嵌入 Java 字符串。
+     */
+    private static final String INJECT_JS =
+            "(function(){if(window.__jdckPatched)return;window.__jdckPatched=1;"
+            + "function send(s){try{if(window.jdckBridge){window.jdckBridge.post(''+s);}}catch(e){}}"
+            + "function bodyStr(b){try{if(!b)return '';if(typeof b==='string')return b;"
+            + "if(typeof URLSearchParams!=='undefined'&&b instanceof URLSearchParams)return b.toString();"
+            + "if(typeof FormData!=='undefined'&&b instanceof FormData){var a=[];"
+            + "b.forEach(function(v,k){try{a.push(k+'='+((typeof v==='string')?v:('[blob '+k+']')));}catch(e){}});"
+            + "return a.join('&');}return ''+b;}catch(e){return '';}}"
+            + "var op=XMLHttpRequest.prototype.open,os=XMLHttpRequest.prototype.send,osh=XMLHttpRequest.prototype.setRequestHeader;"
+            + "XMLHttpRequest.prototype.open=function(m,u){try{this.__jdckU=''+u;}catch(e){}return op.apply(this,arguments);};"
+            + "XMLHttpRequest.prototype.setRequestHeader=function(k,v){try{send('hdr '+k+'='+v+' &url='+this.__jdckU);}catch(e){}return osh.apply(this,arguments);};"
+            + "XMLHttpRequest.prototype.send=function(b){try{send('xhr body='+bodyStr(b)+' &url='+this.__jdckU+' &cookie='+(document.cookie||''));}catch(e){}return os.apply(this,arguments);};"
+            + "if(window.fetch){var f=window.fetch;window.fetch=function(i,o){try{var u=(typeof i==='string')?i:((i&&i.url)||'');"
+            + "var s='fetch body='+bodyStr(o&&o.body)+' &headers='+JSON.stringify(((o&&o.headers)||{}))+' &url='+u+' &cookie='+(document.cookie||'');"
+            + "send(s);}catch(e){}return f.apply(this,arguments);};}"
+            + "if(navigator.sendBeacon){var sb=navigator.sendBeacon.bind(navigator);"
+            + "navigator.sendBeacon=function(u,b){try{send('beacon body='+bodyStr(b)+' &url='+u+' &cookie='+(document.cookie||''));}catch(e){}return sb(u,b);};}"
+            + "try{send('init cookie='+(document.cookie||''));}catch(e){}"
+            + "})();";
+
+    /**
+     * JS 桥：H5 页面里补丁后的 XHR/fetch 回传到这里，交给统一的文本扫描。
+     */
+    public static class JsBridge {
+        @JavascriptInterface
+        public void post(String data) {
+            if (data == null || data.isEmpty()) return;
+            scanKv(data);
+            scanJsonKeys(data);
+            scanJdd(data);
+            scanUnionId(data);
         }
     }
 
@@ -337,7 +501,7 @@ public class HookMain implements IXposedHookLoadPackage {
             case "uuid": case "uuidv2": put(F_UUID, value); break;
             case "x-api-eid-token": put(F_EID, value); break;
             case "wg-sdk-token": case "wgtoken": case "wg_token":
-            case "wgsdktoken": put(F_WG, value); break;
+            case "wgsdktoken": case "sdktoken": put(F_WG, value); break;
             case "d_brand": put(F_BRAND, value); break;
             case "d_model": put(F_MODEL, value); break;
             case "osversion": case "os_version": put(F_OS, value); break;
@@ -347,6 +511,7 @@ public class HookMain implements IXposedHookLoadPackage {
             case "area": put(F_AREA, value); break;
             case "lng": case "longitude": put(F_LNG, value); break;
             case "lat": case "latitude": put(F_LAT, value); break;
+            case "unionid": put(F_UNION, value); break;
             default: break;
         }
     }
@@ -421,6 +586,18 @@ public class HookMain implements IXposedHookLoadPackage {
                     put(F_EID, v);
                 }
             }
+        }
+    }
+
+    /**
+     * JSON 形态的字段扫描（"d_brand":"Xiaomi" / "wg-sdk-token":"jdd01..."）。
+     * 主要吃 JS 桥回传与本地存储里的 JSON，key 统一交给 putKnown 归一化。
+     */
+    private static void scanJsonKeys(String src) {
+        if (src == null || src.length() < 6) return;
+        Matcher m = P_JSON_KV.matcher(src);
+        while (m.find()) {
+            putKnown(m.group(1), m.group(2));
         }
     }
 
