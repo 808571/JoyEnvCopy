@@ -82,6 +82,12 @@ public class HookMain implements IXposedHookLoadPackage {
     private static final Pattern P_UA_VERSION = Pattern.compile("^jdapp;[^;]+;([^;]+);");
     /** JSON body 里的 unionId（快递小哥用，抓包正文形态） */
     private static final Pattern P_UNION_ID = Pattern.compile("\"unionId\"\\s*:\\s*\"([0-9a-zA-Z_\\-]{16,64})\"");
+    /**
+     * wg-sdk-token / x-api-eid-token 兜底匹配：
+     * 不管出现在头、表单值、URL 还是本地存储，只要文本里出现
+     * jdd 开头、100~400 位的凭证串就按前缀分类（jdd01 → wg，其余 → eid）。
+     */
+    private static final Pattern P_JDD_TOKEN = Pattern.compile("jdd[0-9A-Za-z_\\-]{99,399}");
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
@@ -141,10 +147,11 @@ public class HookMain implements IXposedHookLoadPackage {
                             harvestHeader(hn, hv);
                         }
 
-                        // 2) URL 查询参数
+                        // 2) URL 查询参数（整串也扫一遍，防 token 藏在 path 里）
                         Object url = XposedHelpers.callMethod(req, "url");
                         if (url != null) {
                             parseQuery(url.toString());
+                            scanJdd(url.toString());
                         }
 
                         // 3) 请求体：FormBody 逐项读，其它 body 走 toString 兜底
@@ -174,8 +181,9 @@ public class HookMain implements IXposedHookLoadPackage {
                 String name = (String) XposedHelpers.callMethod(body, "name", i);
                 String value = (String) XposedHelpers.callMethod(body, "value", i);
                 putKnown(name, value);
-                // body 字段本身是 JSON，里面可能藏 unionId
+                // body 字段本身是 JSON，里面可能藏 unionId / wg token
                 scanUnionId(value);
+                scanJdd(value);
             }
         } catch (Throwable ignore) {
             // 不是 FormBody：尝试 toString 再扫一遍（多数情况下拿不到有用内容，无害）
@@ -184,6 +192,7 @@ public class HookMain implements IXposedHookLoadPackage {
                 if (s instanceof String) {
                     scanKv((String) s);
                     scanUnionId((String) s);
+                    scanJdd((String) s);
                 }
             } catch (Throwable ignore2) {
                 // 忽略
@@ -206,6 +215,7 @@ public class HookMain implements IXposedHookLoadPackage {
                             harvestHeader(name, value);
                             // 有些实现直接把 k=v 串塞进头值，也扫一遍
                             scanKv(value);
+                            scanJdd(value);
                         }
                     });
             log("URLConnection hook 安装成功");
@@ -236,6 +246,8 @@ public class HookMain implements IXposedHookLoadPackage {
                             if (val instanceof String) {
                                 putKnown(key, (String) val);
                                 scanKv((String) val);
+                                scanJdd((String) val);
+                                scanUnionId((String) val);
                             }
                         }
                     });
@@ -254,6 +266,8 @@ public class HookMain implements IXposedHookLoadPackage {
                             if (e.getValue() instanceof String) {
                                 putKnown(String.valueOf(e.getKey()), (String) e.getValue());
                                 scanKv((String) e.getValue());
+                                scanJdd((String) e.getValue());
+                                scanUnionId((String) e.getValue());
                             }
                         }
                     }
@@ -286,6 +300,8 @@ public class HookMain implements IXposedHookLoadPackage {
         } else {
             scanKv(v);
         }
+        // wg-sdk-token 不一定带标准头名：值内容兜底扫一遍
+        scanJdd(v);
     }
 
     /**
@@ -304,6 +320,8 @@ public class HookMain implements IXposedHookLoadPackage {
             int e = p.indexOf('=');
             if (e <= 0) continue;
             putKnown(p.substring(0, e), p.substring(e + 1));
+            // 参数值里也可能直接就是一段 jdd 凭证
+            scanJdd(p.substring(e + 1));
         }
     }
 
@@ -318,7 +336,8 @@ public class HookMain implements IXposedHookLoadPackage {
             case "pt_pin": case "pin": put(F_PT_PIN, value); break;
             case "uuid": case "uuidv2": put(F_UUID, value); break;
             case "x-api-eid-token": put(F_EID, value); break;
-            case "wg-sdk-token": put(F_WG, value); break;
+            case "wg-sdk-token": case "wgtoken": case "wg_token":
+            case "wgsdktoken": put(F_WG, value); break;
             case "d_brand": put(F_BRAND, value); break;
             case "d_model": put(F_MODEL, value); break;
             case "osversion": case "os_version": put(F_OS, value); break;
@@ -378,6 +397,30 @@ public class HookMain implements IXposedHookLoadPackage {
         Matcher m = P_UNION_ID.matcher(src);
         if (m.find()) {
             put(F_UNION, m.group(1));
+        }
+    }
+
+    /**
+     * jdd 凭证兜底扫描（wg-sdk-token / x-api-eid-token）。
+     * 京东可能用非标准头名或把凭证藏在 body / URL / SP 里，
+     * 因此只认值本身的形态：jdd 开头、100~400 位。
+     * 分类规则与 JDOOOK 一致：jdd01 开头 → wg-sdk-token，其余 → x-api-eid-token。
+     * 已有正规来源的值优先，这里只在缺项时补位，避免互相覆盖。
+     */
+    private static void scanJdd(String src) {
+        if (src == null || src.length() < 103) return;
+        Matcher m = P_JDD_TOKEN.matcher(src);
+        while (m.find()) {
+            String v = m.group();
+            if (v.startsWith("jdd01")) {
+                if (!sFields.containsKey(F_WG)) {
+                    put(F_WG, v);
+                }
+            } else {
+                if (!sFields.containsKey(F_EID)) {
+                    put(F_EID, v);
+                }
+            }
         }
     }
 
