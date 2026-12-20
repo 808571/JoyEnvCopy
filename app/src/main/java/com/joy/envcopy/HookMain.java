@@ -4,12 +4,18 @@ import android.app.Application;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.graphics.PixelFormat;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.util.AttributeSet;
+import android.view.Gravity;
+import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebView;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import java.util.Map;
@@ -81,6 +87,15 @@ public class HookMain implements IXposedHookLoadPackage {
 
     private static Context sAppContext = null;
 
+    // ---------------------------------------------------------------- 悬浮窗状态
+
+    /** 是否主进程（悬浮窗只在主进程建，避免 :push 等子进程重复弹） */
+    private static volatile boolean sIsMain = false;
+    private static WindowManager sWm = null;
+    private static TextView sOverlayView = null;
+    /** 无悬浮窗权限时降级为 Toast 提示 */
+    private static volatile boolean sOverlayFailed = false;
+
     /** UA 里兜底提取 build / clientVersion 用 */
     private static final Pattern P_APP_BUILD = Pattern.compile("appBuild/(\\d{5,8})");
     private static final Pattern P_UA_VERSION = Pattern.compile("^jdapp;[^;]+;([^;]+);");
@@ -108,6 +123,8 @@ public class HookMain implements IXposedHookLoadPackage {
             return;
         }
         log("进入京东进程: " + lpparam.processName);
+        sIsMain = lpparam.processName == null
+                || TARGET_PACKAGE.equals(lpparam.processName);
 
         // 0) 拿到 Application，用于弹 Toast / 写剪贴板
         hookApplication(lpparam);
@@ -136,11 +153,143 @@ public class HookMain implements IXposedHookLoadPackage {
                         @Override
                         protected void afterHookedMethod(MethodHookParam param) {
                             sAppContext = (Context) param.thisObject;
+                            // 主进程创建悬浮窗，实时展示采集进度
+                            if (sIsMain && sAppContext != null) {
+                                initOverlay(sAppContext);
+                            }
                         }
                     });
         } catch (Throwable t) {
             log("hook Application 失败: " + t);
         }
+    }
+
+    // ---------------------------------------------------------------- 悬浮窗
+
+    /**
+     * 创建进度悬浮窗（用京东自身的「显示在其他应用上层」权限）。
+     * 无权限或创建失败时降级为 Toast，逐字段提示缺项。
+     */
+    private static void initOverlay(final Context ctx) {
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (!Settings.canDrawOverlays(ctx)) {
+                        sOverlayFailed = true;
+                        log("京东无悬浮窗权限，降级用 Toast 提示缺项");
+                        return;
+                    }
+                    WindowManager wm = (WindowManager)
+                            ctx.getSystemService(Context.WINDOW_SERVICE);
+                    if (wm == null) {
+                        sOverlayFailed = true;
+                        return;
+                    }
+                    TextView tv = new TextView(ctx);
+                    tv.setTextSize(11);
+                    tv.setTextColor(0xFFFFFFFF);
+                    tv.setBackgroundColor(0x99000000);
+                    tv.setPadding(28, 14, 28, 14);
+
+                    WindowManager.LayoutParams lp = new WindowManager.LayoutParams();
+                    lp.width = WindowManager.LayoutParams.WRAP_CONTENT;
+                    lp.height = WindowManager.LayoutParams.WRAP_CONTENT;
+                    lp.type = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                            ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                            : WindowManager.LayoutParams.TYPE_PHONE;
+                    lp.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+                    lp.format = PixelFormat.TRANSLUCENT;
+                    lp.gravity = Gravity.TOP | Gravity.START;
+                    lp.x = 40;
+                    lp.y = 300;
+
+                    wm.addView(tv, lp);
+                    sWm = wm;
+                    sOverlayView = tv;
+                    updateOverlay();
+                    log("悬浮窗已创建");
+                } catch (Throwable t) {
+                    sOverlayFailed = true;
+                    log("悬浮窗创建失败: " + t);
+                }
+            }
+        });
+    }
+
+    /** 字段变化后刷新悬浮窗（或 Toast 兜底） */
+    private static void updateOverlay() {
+        final String text = buildStatusText();
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (sOverlayView != null) {
+                        sOverlayView.setText(text);
+                    } else if (sOverlayFailed && sAppContext != null && !text.startsWith("✅")) {
+                        // 无悬浮窗权限：每有新字段时用 Toast 报一次当前缺项
+                        Toast.makeText(sAppContext, "JoyEnvCopy " + text,
+                                Toast.LENGTH_SHORT).show();
+                    }
+                } catch (Throwable t) {
+                    log("悬浮窗刷新失败: " + t);
+                }
+            }
+        });
+    }
+
+    /** 状态文案：如「7/10 缺: uuid,eid」，集齐后「✅ 10/10 已复制 JD_COOKIE」 */
+    private static String buildStatusText() {
+        int got = 0;
+        for (String r : REQUIRED) {
+            if (sFields.containsKey(r)) got++;
+        }
+        StringBuilder miss = new StringBuilder();
+        for (String r : REQUIRED) {
+            if (!sFields.containsKey(r)) {
+                if (miss.length() > 0) miss.append(",");
+                miss.append(displayName(r));
+            }
+        }
+        if (miss.length() == 0) {
+            return "✅ " + got + "/" + REQUIRED.length + " 已复制 JD_COOKIE";
+        }
+        return got + "/" + REQUIRED.length + " 缺: " + miss;
+    }
+
+    /** 必填字段的短显示名 */
+    private static String displayName(String field) {
+        switch (field) {
+            case F_PT_KEY: return "pt_key";
+            case F_PT_PIN: return "pt_pin";
+            case F_UA: return "UA";
+            case F_UUID: return "uuid";
+            case F_EID: return "eid";
+            case F_BRAND: return "d_brand";
+            case F_MODEL: return "d_model";
+            case F_OS: return "osVersion";
+            case F_BUILD: return "build";
+            case F_CLIENT: return "clientVer";
+            default: return field;
+        }
+    }
+
+    /** 复制成功后 10 秒自动撤掉悬浮窗，不打扰正常使用 */
+    private static void scheduleDismissOverlay() {
+        new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (sOverlayView != null && sWm != null) {
+                        sWm.removeView(sOverlayView);
+                        sOverlayView = null;
+                        log("悬浮窗已自动移除");
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }, 10000);
     }
 
     // ---------------------------------------------------------------- 第一路：okhttp
@@ -624,6 +773,8 @@ public class HookMain implements IXposedHookLoadPackage {
         }
 
         tryAssemble();
+        // 悬浮窗 / Toast 实时刷新进度
+        updateOverlay();
     }
 
     /** 从 jdapp UA 里兜底提取 build 与 clientVersion */
@@ -725,6 +876,8 @@ public class HookMain implements IXposedHookLoadPackage {
         sLastFull = full;
         log("【集齐】完整 JD_COOKIE: " + full);
         copyToClipboard(full);
+        // 悬浮窗显示成功状态，10 秒后自动撤掉
+        scheduleDismissOverlay();
     }
 
     private static String missingList() {
