@@ -1,0 +1,583 @@
+package com.joy.envcopy;
+
+import android.app.Application;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.os.Handler;
+import android.os.Looper;
+import android.widget.Toast;
+
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+import de.robv.android.xposed.IXposedHookLoadPackage;
+import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XposedBridge;
+import de.robv.android.xposed.XposedHelpers;
+import de.robv.android.xposed.callbacks.XC_LoadPackage;
+
+/**
+ * 京东 JD_COOKIE 全字段自动采集模块（配合 JDOOOK 脚本使用）。
+ *
+ * 输出格式（与 JDOOOK 的 JD_COOKIE 写法一致）：
+ *   pt_key=...;pt_pin=...;User-Agent=jdapp;...;uuid=...;x-api-eid-token=...;
+ *   wg-sdk-token=...;d_brand=...;d_model=...;osVersion=...;build=...;clientVersion=...
+ * 可选追加：area=...;longitude=...;latitude=...;unionId=...
+ *
+ * 采集来源（四路，互为兜底）：
+ *   1. okhttp3 请求头（Cookie / User-Agent / x-api-eid-token / wg-sdk-token）
+ *   2. okhttp3 表单体（uuid / d_brand / d_model / osVersion / build / clientVersion / area / lng / lat）
+ *   3. URL 查询参数 + URLConnection 请求头
+ *   4. SharedPreferences 本地存储
+ *
+ * 设计原则：
+ *   - 仅作用于 com.jingdong.app.mall
+ *   - 不包含任何网络代码，不存在上传路径
+ *   - 必填字段集齐后自动拼接、写入剪贴板并弹「JD_COOKIE已复制」
+ *   - 可选字段（wg-sdk-token / area / 经纬度 / unionId）晚到时会重新拼接再复制一次
+ */
+public class HookMain implements IXposedHookLoadPackage {
+
+    private static final String TAG = "JoyEnvCopy";
+    private static final String TARGET_PACKAGE = "com.jingdong.app.mall";
+
+    // ---------------------------------------------------------------- 字段表
+
+    /** 内部统一字段名（小写）→ JDOOOK 侧名称的映射见 assemble() */
+    private static final String F_PT_KEY = "pt_key";
+    private static final String F_PT_PIN = "pt_pin";
+    private static final String F_UA = "user_agent";
+    private static final String F_UUID = "uuid";
+    private static final String F_EID = "eid_token";
+    private static final String F_WG = "wg_token";
+    private static final String F_BRAND = "d_brand";
+    private static final String F_MODEL = "d_model";
+    private static final String F_OS = "os_version";
+    private static final String F_BUILD = "build";
+    private static final String F_CLIENT = "client_version";
+    private static final String F_AREA = "area";
+    private static final String F_LNG = "longitude";
+    private static final String F_LAT = "latitude";
+    private static final String F_UNION = "unionid";
+
+    /** JDOOOK 要求的必填项：缺任何一项都不复制，等下一批请求补齐 */
+    private static final String[] REQUIRED = {
+            F_PT_KEY, F_PT_PIN, F_UA, F_UUID, F_EID,
+            F_BRAND, F_MODEL, F_OS, F_BUILD, F_CLIENT
+    };
+
+    /** 收集到的字段。hook 可能来自多个线程，用并发容器 */
+    private static final Map<String, String> sFields = new ConcurrentHashMap<>();
+
+    /** 上一次拼接复制出去的完整串，避免重复刷剪贴板 */
+    private static volatile String sLastFull = null;
+
+    private static Context sAppContext = null;
+
+    /** UA 里兜底提取 build / clientVersion 用 */
+    private static final Pattern P_APP_BUILD = Pattern.compile("appBuild/(\\d{5,8})");
+    private static final Pattern P_UA_VERSION = Pattern.compile("^jdapp;[^;]+;([^;]+);");
+    /** JSON body 里的 unionId（快递小哥用，抓包正文形态） */
+    private static final Pattern P_UNION_ID = Pattern.compile("\"unionId\"\\s*:\\s*\"([0-9a-zA-Z_\\-]{16,64})\"");
+
+    @Override
+    public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
+        if (!TARGET_PACKAGE.equals(lpparam.packageName)) {
+            return;
+        }
+        log("进入京东进程: " + lpparam.processName);
+
+        // 0) 拿到 Application，用于弹 Toast / 写剪贴板
+        hookApplication(lpparam);
+
+        // 1) okhttp 请求头 + 表单体 + URL 参数（命中率最高）
+        hookOkHttp(lpparam);
+
+        // 2) URLConnection 请求头兜底
+        hookHttpURLConnection(lpparam);
+
+        // 3) SharedPreferences 兜底（pt_key / pt_pin 常落在这里）
+        hookSharedPreferences(lpparam);
+    }
+
+    // ---------------------------------------------------------------- 上下文
+
+    private void hookApplication(XC_LoadPackage.LoadPackageParam lpparam) {
+        try {
+            XposedHelpers.findAndHookMethod(
+                    Application.class, "onCreate", new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            sAppContext = (Context) param.thisObject;
+                        }
+                    });
+        } catch (Throwable t) {
+            log("hook Application 失败: " + t);
+        }
+    }
+
+    // ---------------------------------------------------------------- 第一路：okhttp
+
+    private void hookOkHttp(XC_LoadPackage.LoadPackageParam lpparam) {
+        try {
+            Class<?> builder = XposedHelpers.findClass(
+                    "okhttp3.Request$Builder", lpparam.classLoader);
+            log("找到 okhttp3.Request$Builder，开始安装 hook");
+            XposedHelpers.findAndHookMethod(builder, "build", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    Object req = param.getResult();
+                    if (req == null) return;
+                    try {
+                        // 1) 请求头
+                        Object headers = XposedHelpers.callMethod(req, "headers");
+                        int size = (Integer) XposedHelpers.callMethod(headers, "size");
+                        for (int i = 0; i < size; i++) {
+                            String hn = (String) XposedHelpers.callMethod(headers, "name", i);
+                            String hv = (String) XposedHelpers.callMethod(headers, "value", i);
+                            harvestHeader(hn, hv);
+                        }
+
+                        // 2) URL 查询参数
+                        Object url = XposedHelpers.callMethod(req, "url");
+                        if (url != null) {
+                            parseQuery(url.toString());
+                        }
+
+                        // 3) 请求体：FormBody 逐项读，其它 body 走 toString 兜底
+                        Object body = XposedHelpers.callMethod(req, "body");
+                        if (body != null) {
+                            harvestBody(body);
+                        }
+                    } catch (Throwable t) {
+                        log("okhttp build 处理异常: " + t);
+                    }
+                }
+            });
+            log("okhttp hook 安装成功");
+        } catch (Throwable t) {
+            log("未找到 okhttp3.Request$Builder —— " + t);
+        }
+    }
+
+    /**
+     * 请求体采集。京东 api.m.jd.com 的 functionId 请求是标准 FormBody，
+     * 里面正好带着 uuid / d_brand / d_model / osVersion / build / clientVersion 等字段。
+     */
+    private static void harvestBody(Object body) {
+        try {
+            Integer size = (Integer) XposedHelpers.callMethod(body, "size");
+            for (int i = 0; i < size; i++) {
+                String name = (String) XposedHelpers.callMethod(body, "name", i);
+                String value = (String) XposedHelpers.callMethod(body, "value", i);
+                putKnown(name, value);
+                // body 字段本身是 JSON，里面可能藏 unionId
+                scanUnionId(value);
+            }
+        } catch (Throwable ignore) {
+            // 不是 FormBody：尝试 toString 再扫一遍（多数情况下拿不到有用内容，无害）
+            try {
+                Object s = XposedHelpers.callMethod(body, "toString");
+                if (s instanceof String) {
+                    scanKv((String) s);
+                    scanUnionId((String) s);
+                }
+            } catch (Throwable ignore2) {
+                // 忽略
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- 第二路：URLConnection
+
+    private void hookHttpURLConnection(XC_LoadPackage.LoadPackageParam lpparam) {
+        try {
+            XposedHelpers.findAndHookMethod(
+                    "java.net.URLConnection", lpparam.classLoader,
+                    "setRequestProperty", String.class, String.class, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            String name = (String) param.args[0];
+                            String value = (String) param.args[1];
+                            if (name == null || value == null) return;
+                            harvestHeader(name, value);
+                            // 有些实现直接把 k=v 串塞进头值，也扫一遍
+                            scanKv(value);
+                        }
+                    });
+            log("URLConnection hook 安装成功");
+        } catch (Throwable t) {
+            log("hook setRequestProperty 失败: " + t);
+        }
+    }
+
+    // ---------------------------------------------------------------- 第三路：SharedPreferences
+
+    private void hookSharedPreferences(XC_LoadPackage.LoadPackageParam lpparam) {
+        Class<?> spImpl;
+        try {
+            spImpl = XposedHelpers.findClass(
+                    "android.app.SharedPreferencesImpl", lpparam.classLoader);
+        } catch (Throwable t) {
+            log("找不到 SharedPreferencesImpl: " + t);
+            return;
+        }
+
+        try {
+            XposedHelpers.findAndHookMethod(spImpl, "getString",
+                    String.class, String.class, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            String key = (String) param.args[0];
+                            Object val = param.getResult();
+                            if (val instanceof String) {
+                                putKnown(key, (String) val);
+                                scanKv((String) val);
+                            }
+                        }
+                    });
+        } catch (Throwable t) {
+            log("hook getString 失败: " + t);
+        }
+
+        try {
+            XposedHelpers.findAndHookMethod(spImpl, "getAll", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    Object res = param.getResult();
+                    if (res instanceof Map) {
+                        for (Object o : ((Map<?, ?>) res).entrySet()) {
+                            Map.Entry<?, ?> e = (Map.Entry<?, ?>) o;
+                            if (e.getValue() instanceof String) {
+                                putKnown(String.valueOf(e.getKey()), (String) e.getValue());
+                                scanKv((String) e.getValue());
+                            }
+                        }
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            log("hook getAll 失败: " + t);
+        }
+    }
+
+    // ---------------------------------------------------------------- 采集入口
+
+    /**
+     * 头名 + 头值（也用于 URLConnection / 查询参数名值对）的统一入口。
+     */
+    private static void harvestHeader(String name, String value) {
+        if (name == null || value == null) return;
+        String ln = name.trim().toLowerCase();
+        String v = value.trim();
+        if (v.isEmpty()) return;
+
+        if (ln.equals("cookie") || ln.equals("set-cookie")) {
+            scanKv(v);
+        } else if (ln.equals("user-agent") || ln.equals("ua")) {
+            put(F_UA, v);
+        } else if (ln.equals("x-api-eid-token") || ln.equals("eid-token")) {
+            put(F_EID, v);
+        } else if (ln.contains("wg") && (ln.contains("token") || ln.contains("sdk"))) {
+            put(F_WG, v);
+        } else {
+            scanKv(v);
+        }
+    }
+
+    /**
+     * 解析 URL 查询串（?a=b&c=d 形式）里的已知字段。
+     */
+    private static void parseQuery(String url) {
+        if (url == null) return;
+        int q = url.indexOf('?');
+        if (q < 0 || q == url.length() - 1) return;
+        String query = url.substring(q + 1);
+        // 去掉 fragment
+        int h = query.indexOf('#');
+        if (h >= 0) query = query.substring(0, h);
+        String[] pairs = query.split("&");
+        for (String p : pairs) {
+            int e = p.indexOf('=');
+            if (e <= 0) continue;
+            putKnown(p.substring(0, e), p.substring(e + 1));
+        }
+    }
+
+    /**
+     * 「参数名 → 字段」的精确匹配（FormBody / SP 键 / 查询参数共用）。
+     */
+    private static void putKnown(String name, String value) {
+        if (name == null || value == null || value.isEmpty()) return;
+        String ln = name.trim().toLowerCase();
+        switch (ln) {
+            case "pt_key": put(F_PT_KEY, value); break;
+            case "pt_pin": case "pin": put(F_PT_PIN, value); break;
+            case "uuid": case "uuidv2": put(F_UUID, value); break;
+            case "x-api-eid-token": put(F_EID, value); break;
+            case "wg-sdk-token": put(F_WG, value); break;
+            case "d_brand": put(F_BRAND, value); break;
+            case "d_model": put(F_MODEL, value); break;
+            case "osversion": case "os_version": put(F_OS, value); break;
+            case "build": case "appbuild": put(F_BUILD, value); break;
+            case "clientversion": case "client_version":
+            case "version": put(F_CLIENT, value); break;
+            case "area": put(F_AREA, value); break;
+            case "lng": case "longitude": put(F_LNG, value); break;
+            case "lat": case "latitude": put(F_LAT, value); break;
+            default: break;
+        }
+    }
+
+    /**
+     * 在任意文本里找「token=值」形态的已知字段（Cookie 串、SP 值等）。
+     */
+    private static void scanKv(String src) {
+        if (src == null || src.length() < 5) return;
+        findToken(src, "pt_key", F_PT_KEY);
+        findToken(src, "pt_pin", F_PT_PIN);
+        findToken(src, "uuid", F_UUID);
+        findToken(src, "x-api-eid-token", F_EID);
+        findToken(src, "wg-sdk-token", F_WG);
+        findToken(src, "d_brand", F_BRAND);
+        findToken(src, "d_model", F_MODEL);
+        findToken(src, "osversion", F_OS);
+        findToken(src, "build", F_BUILD);
+        findToken(src, "clientversion", F_CLIENT);
+        findToken(src, "area", F_AREA);
+        findToken(src, "lng", F_LNG);
+        findToken(src, "lat", F_LAT);
+    }
+
+    /** 找 token=（忽略大小写），取到分隔符为止的值 */
+    private static void findToken(String src, String token, String field) {
+        String lower = src.toLowerCase();
+        String needle = token + "=";
+        int idx = lower.indexOf(needle);
+        if (idx < 0) return;
+        String after = src.substring(idx + needle.length());
+        int end = after.length();
+        for (int i = 0; i < after.length(); i++) {
+            if (isSeparator(after.charAt(i))) {
+                end = i;
+                break;
+            }
+        }
+        String v = after.substring(0, end).trim();
+        if (!v.isEmpty()) {
+            put(field, v);
+        }
+    }
+
+    /** JSON body 里的 unionId（注意不是 shareUnionId） */
+    private static void scanUnionId(String src) {
+        if (src == null || src.length() < 20) return;
+        Matcher m = P_UNION_ID.matcher(src);
+        if (m.find()) {
+            put(F_UNION, m.group(1));
+        }
+    }
+
+    // ---------------------------------------------------------------- 字段校验与入库
+
+    /**
+     * 入库统一入口：先按 JDOOOK 的要求校验形态，再决定是否保存。
+     */
+    private static void put(String field, String rawValue) {
+        if (rawValue == null) return;
+        String v = rawValue.trim();
+        if (v.isEmpty()) return;
+        if (!validate(field, v)) return;
+
+        String old = sFields.get(field);
+        if (v.equals(old)) return; // 已有同值，去重
+
+        sFields.put(field, v);
+        log("收集到 " + field + " (len=" + v.length() + ")");
+
+        // UA 兜底：build / clientVersion 没单独拿到时，从 UA 里解析
+        if (F_UA.equals(field)) {
+            deriveFromUa(v);
+        }
+
+        tryAssemble();
+    }
+
+    /** 从 jdapp UA 里兜底提取 build 与 clientVersion */
+    private static void deriveFromUa(String ua) {
+        if (!sFields.containsKey(F_BUILD)) {
+            Matcher m = P_APP_BUILD.matcher(ua);
+            if (m.find()) {
+                sFields.put(F_BUILD, m.group(1));
+                log("从 UA 兜底取得 build=" + m.group(1));
+            }
+        }
+        if (!sFields.containsKey(F_CLIENT)) {
+            Matcher m = P_UA_VERSION.matcher(ua);
+            if (m.find()) {
+                sFields.put(F_CLIENT, m.group(1));
+                log("从 UA 兜底取得 clientVersion=" + m.group(1));
+            }
+        }
+    }
+
+    /**
+     * 按 JDOOOK README 的字段要求做形态校验，不合格的值直接丢弃。
+     */
+    private static boolean validate(String field, String v) {
+        if (v.length() > 512) return false;
+        switch (field) {
+            case F_PT_KEY:
+                return v.length() >= 20 && v.indexOf(' ') < 0;
+            case F_PT_PIN:
+                return v.length() <= 64;
+            case F_UA:
+                return v.startsWith("jdapp;");
+            case F_UUID:
+                // 32~40 位十六进制
+                return v.matches("[0-9a-fA-F]{32,40}");
+            case F_EID:
+                // jdd 开头，长度 100~400
+                return v.startsWith("jdd") && v.length() >= 100 && v.length() <= 400;
+            case F_WG:
+                // jdd01 开头，长度至少 100
+                return v.startsWith("jdd01") && v.length() >= 100;
+            case F_BRAND:
+            case F_MODEL:
+                return isPlainTextDevice(v);
+            case F_OS:
+                return v.matches("[0-9][0-9.]{0,7}");
+            case F_BUILD:
+                // 5~8 位数字
+                return v.matches("[0-9]{5,8}");
+            case F_CLIENT:
+                return v.matches("[0-9][0-9.]{0,11}");
+            case F_AREA:
+                return v.length() >= 6 && v.length() <= 64;
+            case F_LNG:
+            case F_LAT:
+                return v.matches("-?[0-9]{1,3}\\.[0-9]+");
+            case F_UNION:
+                return v.length() >= 16 && v.length() <= 64;
+            default:
+                return false;
+        }
+    }
+
+    /** d_brand / d_model 只认明文机型，密文（长十六进制/疑似 base64）丢掉 */
+    private static boolean isPlainTextDevice(String s) {
+        if (s.length() < 2 || s.length() > 64) return false;
+        if (s.matches("[0-9a-fA-F]{16,}")) return false; // 密文
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c <= 0x20 || c == '%' || c == '=' || c == '+') return false;
+        }
+        return true;
+    }
+
+    /** 分隔符：兼容半角全角 */
+    private static boolean isSeparator(char c) {
+        switch (c) {
+            case ';': case ',': case '&': case '"': case '\'':
+            case ' ': case '\t': case '\n': case '\r':
+            case '\uFF1B': case '\uFF0C': case '\uFF1A': case '\uFF06': case '\u3000':
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    // ---------------------------------------------------------------- 拼接与复制
+
+    /** 必填集齐才拼；可选字段晚到时字符串会变化，变化才重新复制 */
+    private static void tryAssemble() {
+        for (String r : REQUIRED) {
+            if (!sFields.containsKey(r)) {
+                log("还缺: " + missingList());
+                return;
+            }
+        }
+        String full = assemble();
+        if (full.equals(sLastFull)) return;
+        sLastFull = full;
+        log("【集齐】完整 JD_COOKIE: " + full);
+        copyToClipboard(full);
+    }
+
+    private static String missingList() {
+        StringBuilder sb = new StringBuilder();
+        for (String r : REQUIRED) {
+            if (!sFields.containsKey(r)) {
+                if (sb.length() > 0) sb.append(",");
+                sb.append(r);
+            }
+        }
+        return sb.toString();
+    }
+
+    /** 按 JDOOOK 的 JD_COOKIE 分号写法拼接 */
+    private static String assemble() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("pt_key=").append(sFields.get(F_PT_KEY))
+          .append(";pt_pin=").append(sFields.get(F_PT_PIN))
+          .append(";User-Agent=").append(sFields.get(F_UA))
+          .append(";uuid=").append(sFields.get(F_UUID))
+          .append(";x-api-eid-token=").append(sFields.get(F_EID));
+        // wg-sdk-token 按脚本才需要，有就带上
+        if (sFields.containsKey(F_WG)) {
+            sb.append(";wg-sdk-token=").append(sFields.get(F_WG));
+        }
+        sb.append(";d_brand=").append(sFields.get(F_BRAND))
+          .append(";d_model=").append(sFields.get(F_MODEL))
+          .append(";osVersion=").append(sFields.get(F_OS))
+          .append(";build=").append(sFields.get(F_BUILD))
+          .append(";clientVersion=").append(sFields.get(F_CLIENT));
+        // 守护豆田定位（可选）
+        if (sFields.containsKey(F_AREA)) {
+            sb.append(";area=").append(sFields.get(F_AREA));
+        }
+        if (sFields.containsKey(F_LNG)) {
+            sb.append(";longitude=").append(sFields.get(F_LNG));
+        }
+        if (sFields.containsKey(F_LAT)) {
+            sb.append(";latitude=").append(sFields.get(F_LAT));
+        }
+        // 快递小哥 unionId（可选）
+        if (sFields.containsKey(F_UNION)) {
+            sb.append(";unionId=").append(sFields.get(F_UNION));
+        }
+        return sb.toString();
+    }
+
+    // ---------------------------------------------------------------- 输出
+
+    private static void copyToClipboard(final String text) {
+        final Context ctx = sAppContext;
+        if (ctx == null) {
+            log("没有拿到 Context，无法写剪贴板");
+            return;
+        }
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    ClipboardManager cm = (ClipboardManager)
+                            ctx.getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText("JD_COOKIE", text));
+                    }
+                    Toast.makeText(ctx, "JD_COOKIE已复制，可直接填入青龙变量", Toast.LENGTH_LONG).show();
+                } catch (Throwable t) {
+                    log("写剪贴板失败: " + t);
+                }
+            }
+        });
+    }
+
+    private static void log(String msg) {
+        XposedBridge.log(TAG + ": " + msg);
+    }
+}
