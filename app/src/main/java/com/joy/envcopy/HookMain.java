@@ -12,6 +12,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
 import android.util.AttributeSet;
+import android.util.Base64;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -23,6 +24,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.lang.reflect.Method;
+import java.net.URLDecoder;
 import java.security.SecureRandom;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -122,6 +124,8 @@ public class HookMain implements IXposedHookLoadPackage {
                     + "|wg-sdk-token|wgSdkToken|sdkToken|x-api-eid-token|area|lng|lat|unionId)"
                     + "[\"']?\\s*[:=]\\s*[\"']?([^\"'&;\\s},]+)",
             Pattern.CASE_INSENSITIVE);
+    /** tttparams=带干扰前缀的 base64 JSON，里面带定位（un_area / gLng / gLat） */
+    private static final Pattern P_TTTPARAMS = Pattern.compile("tttparams=([^&\\s\"'\\]]+)");
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
@@ -148,6 +152,8 @@ public class HookMain implements IXposedHookLoadPackage {
         //    参考自 iOS 的 JDCK.dylib：wg-sdk-token 等字段走 H5 的 XHR/fetch，
         //    不经过 okhttp，必须进到 WebView 的 JS 环境里才能拿到。
         hookWebView();
+        // 京东自研 DongWebView 可能基于腾讯 X5 内核，单独补一套（类不存在则静默跳过）
+        hookX5WebView(lpparam);
     }
 
     // ---------------------------------------------------------------- 上下文
@@ -370,9 +376,9 @@ public class HookMain implements IXposedHookLoadPackage {
                 putDefault(F_BUILD, build);
                 putDefault(F_CLIENT, pi.versionName);
                 if (!sFields.containsKey(F_UA)) {
-                    String ua = "jdapp;android;" + pi.versionName + ";" + Build.VERSION.RELEASE
-                            + ";" + uuid + ";network/wifi;appBuild/" + build
-                            + ";jdSupportDarkMode/0;Mozilla/5.0 (Linux; Android "
+                    // 真实安卓 UA 格式（抓包确认）：jdapp;android;15.10.50;;;M/5.0;appBuild/102649;...
+                    String ua = "jdapp;android;" + pi.versionName + ";;;M/5.0;appBuild/" + build
+                            + ";jdSupportDarkMode/0;lang/zh_CN;site/CN;Mozilla/5.0 (Linux; Android "
                             + Build.VERSION.RELEASE + "; " + Build.MODEL + ")";
                     putDefault(F_UA, ua);
                 }
@@ -475,10 +481,11 @@ public class HookMain implements IXposedHookLoadPackage {
                 String name = (String) XposedHelpers.callMethod(body, "name", i);
                 String value = (String) XposedHelpers.callMethod(body, "value", i);
                 putKnown(name, value);
-                // body 字段本身是 JSON，里面可能藏 unionId / wg token / 设备字段
+                // body 字段本身是 JSON，里面可能藏 unionId / wg token / 设备字段 / tttparams
                 scanUnionId(value);
                 scanJdd(value);
                 scanJsonKeys(value);
+                scanKv(value);
             }
         } catch (Throwable ignore) {
             // 不是 FormBody：尝试 toString 再扫一遍（多数情况下拿不到有用内容，无害）
@@ -681,6 +688,92 @@ public class HookMain implements IXposedHookLoadPackage {
         }
     }
 
+    /**
+     * X5（com.tencent.smtt.sdk.WebView）支持：京东 DongWebView 可能基于 X5 内核。
+     * 方法名与系统 WebView 一致，用反射调用；类不存在时静默跳过。
+     */
+    private void hookX5WebView(XC_LoadPackage.LoadPackageParam lpparam) {
+        Class<?> x5;
+        try {
+            x5 = XposedHelpers.findClass("com.tencent.smtt.sdk.WebView", lpparam.classLoader);
+        } catch (Throwable t) {
+            log("未找到 X5 WebView，跳过");
+            return;
+        }
+        log("找到 X5 WebView，开始安装 hook");
+
+        // 1) 构造时挂 JS 桥
+        Class<?>[][] ctors = {
+                {Context.class},
+                {Context.class, AttributeSet.class},
+                {Context.class, AttributeSet.class, int.class},
+                {Context.class, AttributeSet.class, int.class, int.class},
+                {Context.class, AttributeSet.class, int.class, boolean.class},
+        };
+        for (Class<?>[] c : ctors) {
+            try {
+                XposedHelpers.findAndHookConstructor(x5, c, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        final Object wv = param.thisObject;
+                        new Handler(Looper.getMainLooper()).post(new Runnable() {
+                            @Override
+                            public void run() {
+                                try {
+                                    XposedHelpers.callMethod(wv, "addJavascriptInterface",
+                                            new JsBridge(), "jdckBridge");
+                                    log("X5 WebView 已挂 JS 桥");
+                                } catch (Throwable t) {
+                                    log("X5 addJavascriptInterface 失败: " + t);
+                                }
+                            }
+                        });
+                    }
+                });
+            } catch (Throwable ignored) {
+                // 某些构造函数不存在，忽略
+            }
+        }
+
+        // 2) loadUrl 后延迟注入（反射版）
+        XC_MethodHook injectHook = new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                scheduleInjectX5(param.thisObject);
+            }
+        };
+        try {
+            XposedHelpers.findAndHookMethod(x5, "loadUrl", String.class, injectHook);
+        } catch (Throwable t) {
+            log("hook X5 loadUrl(String) 失败: " + t);
+        }
+        try {
+            XposedHelpers.findAndHookMethod(x5, "loadUrl", String.class, Map.class, injectHook);
+        } catch (Throwable t) {
+            log("hook X5 loadUrl(String,Map) 失败: " + t);
+        }
+    }
+
+    /** X5 版延迟注入（反射调用，postDelayed / evaluateJavascript 签名与系统 WebView 相同） */
+    private static void scheduleInjectX5(final Object wv) {
+        Runnable inject = new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    XposedHelpers.callMethod(wv, "evaluateJavascript", INJECT_JS, (Object) null);
+                } catch (Throwable t) {
+                    log("X5 注入 JS 失败: " + t);
+                }
+                pullWebCookies();
+            }
+        };
+        try {
+            XposedHelpers.callMethod(wv, "postDelayed", inject, Long.valueOf(500));
+            XposedHelpers.callMethod(wv, "postDelayed", inject, Long.valueOf(2500));
+        } catch (Throwable ignored) {
+        }
+    }
+
     /** 主动从 WebView 的 Cookie 管理器里拉京东域 cookie */
     private static void pullWebCookies() {
         try {
@@ -799,7 +892,8 @@ public class HookMain implements IXposedHookLoadPackage {
             case "pt_key": put(F_PT_KEY, value); break;
             case "pt_pin": case "pin": put(F_PT_PIN, value); break;
             case "uuid": case "uuidv2": put(F_UUID, value); break;
-            case "x-api-eid-token": put(F_EID, value); break;
+            case "x-api-eid-token": case "eid-token":
+            case "3ab9d23f7a4b3css": case "jstoken": put(F_EID, value); break;
             case "wg-sdk-token": case "wgtoken": case "wg_token":
             case "wgsdktoken": case "sdktoken": put(F_WG, value); break;
             case "d_brand": put(F_BRAND, value); break;
@@ -826,6 +920,10 @@ public class HookMain implements IXposedHookLoadPackage {
         findToken(src, "uuid", F_UUID);
         findToken(src, "x-api-eid-token", F_EID);
         findToken(src, "wg-sdk-token", F_WG);
+        findToken(src, "sdktoken", F_WG);
+        // 京东 eid cookie（真实抓包确认）：3AB9D23F7A4B3CSS=jdd03...
+        findToken(src, "3ab9d23f7a4b3css", F_EID);
+        findToken(src, "jstoken", F_EID);
         findToken(src, "d_brand", F_BRAND);
         findToken(src, "d_model", F_MODEL);
         findToken(src, "osversion", F_OS);
@@ -834,6 +932,8 @@ public class HookMain implements IXposedHookLoadPackage {
         findToken(src, "area", F_AREA);
         findToken(src, "lng", F_LNG);
         findToken(src, "lat", F_LAT);
+        // tttparams（referer/正文里的带干扰 base64，含定位）
+        scanTttparams(src);
     }
 
     /** 找 token=（忽略大小写），取到分隔符为止的值 */
@@ -899,6 +999,56 @@ public class HookMain implements IXposedHookLoadPackage {
         while (m.find()) {
             putKnown(m.group(1), m.group(2));
         }
+    }
+
+    /**
+     * tttparams 解码（真实抓包确认：referer / 正文里带 6 位干扰前缀，
+     * 尾部被干扰码弄坏，参考 JDOOOK 的做法截断尾部再解）。
+     * 里面是定位 JSON：un_area / lbsArea / gLng / gLat / lbsLng / lbsLat。
+     */
+    private static void scanTttparams(String src) {
+        if (src == null || src.length() < 30) return;
+        Matcher m = P_TTTPARAMS.matcher(src);
+        while (m.find()) {
+            String enc = m.group(1);
+            try {
+                enc = URLDecoder.decode(enc, "UTF-8");
+            } catch (Throwable ignored) {
+            }
+            String json = decodeB64Json(enc);
+            if (json != null) {
+                log("tttparams 解码成功 (len=" + json.length() + ")");
+                scanJsonKeys(json);
+            }
+        }
+    }
+
+    /** 从干扰码包着的 base64 里解出 JSON：找 eyJ 开始，尾部逐位截断再试 */
+    private static String decodeB64Json(String enc) {
+        int idx = enc.indexOf("eyJ");
+        if (idx < 0) return null;
+        String body = enc.substring(idx).replaceAll("[^A-Za-z0-9+/\\-_]", "");
+        for (int cut = 0; cut <= 6 && cut < body.length(); cut++) {
+            String t = body.substring(0, body.length() - cut);
+            int rem = t.length() % 4;
+            if (rem == 1) t = t.substring(0, t.length() - 1);
+            // 先按标准 base64 解，失败再按 URL_SAFE 解
+            for (int mode = 0; mode < 2; mode++) {
+                try {
+                    byte[] d = Base64.decode(t, mode == 0
+                            ? Base64.DEFAULT : Base64.URL_SAFE);
+                    String s = new String(d, "UTF-8");
+                    int a = s.indexOf('{');
+                    int b = s.lastIndexOf('}');
+                    if (a >= 0 && b > a) {
+                        return s.substring(a, b + 1);
+                    }
+                } catch (Throwable ignored) {
+                    // 这个截断点不对，继续试
+                }
+            }
+        }
+        return null;
     }
 
     // ---------------------------------------------------------------- 字段校验与入库
@@ -978,7 +1128,8 @@ public class HookMain implements IXposedHookLoadPackage {
             case F_CLIENT:
                 return v.matches("[0-9][0-9.]{0,11}");
             case F_AREA:
-                return v.length() >= 6 && v.length() <= 64;
+                // "0_0_0_0" 这类空定位不算
+                return v.length() >= 6 && v.length() <= 64 && !v.matches("[0_]+");
             case F_LNG:
             case F_LAT:
                 return v.matches("-?[0-9]{1,3}\\.[0-9]+");
