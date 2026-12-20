@@ -4,6 +4,8 @@ import android.app.Application;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.graphics.PixelFormat;
 import android.os.Build;
 import android.os.Handler;
@@ -11,6 +13,8 @@ import android.os.Looper;
 import android.provider.Settings;
 import android.util.AttributeSet;
 import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
@@ -18,6 +22,8 @@ import android.webkit.WebView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.lang.reflect.Method;
+import java.security.SecureRandom;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
@@ -156,6 +162,8 @@ public class HookMain implements IXposedHookLoadPackage {
                             // 主进程创建悬浮窗，实时展示采集进度
                             if (sIsMain && sAppContext != null) {
                                 initOverlay(sAppContext);
+                                // 参考 JDCK.dylib：设备参数本地合成（uuid 随机生成并持久化）
+                                initDeviceParams(sAppContext);
                             }
                         }
                     });
@@ -192,18 +200,47 @@ public class HookMain implements IXposedHookLoadPackage {
                     tv.setBackgroundColor(0x99000000);
                     tv.setPadding(28, 14, 28, 14);
 
-                    WindowManager.LayoutParams lp = new WindowManager.LayoutParams();
+                    final WindowManager.LayoutParams lp = new WindowManager.LayoutParams();
                     lp.width = WindowManager.LayoutParams.WRAP_CONTENT;
                     lp.height = WindowManager.LayoutParams.WRAP_CONTENT;
                     lp.type = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                             ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
                             : WindowManager.LayoutParams.TYPE_PHONE;
-                    lp.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                            | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+                    // 不抢焦点但允许触摸：拖动换位置，不影响采集
+                    lp.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
                     lp.format = PixelFormat.TRANSLUCENT;
                     lp.gravity = Gravity.TOP | Gravity.START;
                     lp.x = 40;
                     lp.y = 300;
+
+                    // 参考 JDCK.dylib 的 onPan: 悬浮球，支持拖动
+                    final WindowManager finalWm = wm;
+                    tv.setOnTouchListener(new View.OnTouchListener() {
+                        private float downRawX, downRawY;
+                        private int startLpX, startLpY;
+
+                        @Override
+                        public boolean onTouch(View v, MotionEvent ev) {
+                            switch (ev.getActionMasked()) {
+                                case MotionEvent.ACTION_DOWN:
+                                    downRawX = ev.getRawX();
+                                    downRawY = ev.getRawY();
+                                    startLpX = lp.x;
+                                    startLpY = lp.y;
+                                    return true;
+                                case MotionEvent.ACTION_MOVE:
+                                    lp.x = startLpX + (int) (ev.getRawX() - downRawX);
+                                    lp.y = startLpY + (int) (ev.getRawY() - downRawY);
+                                    try {
+                                        finalWm.updateViewLayout(v, lp);
+                                    } catch (Throwable ignored) {
+                                    }
+                                    return true;
+                                default:
+                                    return false;
+                            }
+                        }
+                    });
 
                     wm.addView(tv, lp);
                     sWm = wm;
@@ -290,6 +327,96 @@ public class HookMain implements IXposedHookLoadPackage {
                 }
             }
         }, 10000);
+    }
+
+    // ---------------------------------------------------------------- 设备参数本地合成
+
+    /**
+     * 参考 JDCK.dylib（iOS）的做法：设备参数不依赖网络抓包，直接本地合成。
+     *  - uuid：随机 32 位十六进制，存 SP 持久化复用（对应 iOS 的 jdck_uuid）
+     *  - d_brand / d_model / osVersion：Build 信息
+     *  - build / clientVersion：京东 App 自身的版本信息
+     *  - UA：真实 UA 没抓到时按京东安卓 UA 模板拼一个
+     * 只在缺项时填充（putDefault），之后真实抓到的值仍会覆盖。
+     */
+    private static void initDeviceParams(Context ctx) {
+        try {
+            // 1) uuid：持久化的随机 32 位十六进制
+            String uuid = null;
+            try {
+                SharedPreferences sp = ctx.getSharedPreferences("joyenvcopy", Context.MODE_PRIVATE);
+                uuid = sp.getString("uuid", null);
+                if (uuid == null) {
+                    uuid = randomHex(32);
+                    sp.edit().putString("uuid", uuid).apply();
+                }
+            } catch (Throwable t) {
+                log("读取持久化 uuid 失败: " + t);
+            }
+            if (uuid == null) {
+                uuid = randomHex(32);
+            }
+            putDefault(F_UUID, uuid);
+
+            // 2) 机型与系统版本
+            putDefault(F_BRAND, Build.BRAND);
+            putDefault(F_MODEL, Build.MODEL);
+            putDefault(F_OS, Build.VERSION.RELEASE);
+
+            // 3) 京东 App 版本信息 + UA 模板
+            try {
+                PackageInfo pi = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0);
+                String build = String.valueOf(appVersionCode(pi));
+                putDefault(F_BUILD, build);
+                putDefault(F_CLIENT, pi.versionName);
+                if (!sFields.containsKey(F_UA)) {
+                    String ua = "jdapp;android;" + pi.versionName + ";" + Build.VERSION.RELEASE
+                            + ";" + uuid + ";network/wifi;appBuild/" + build
+                            + ";jdSupportDarkMode/0;Mozilla/5.0 (Linux; Android "
+                            + Build.VERSION.RELEASE + "; " + Build.MODEL + ")";
+                    putDefault(F_UA, ua);
+                }
+            } catch (Throwable t) {
+                log("读取京东包信息失败: " + t);
+            }
+            log("设备参数合成完成: uuid/d_brand/d_model/osVersion/build/clientVersion/UA 兜底就绪");
+        } catch (Throwable t) {
+            log("设备参数合成失败: " + t);
+        }
+    }
+
+    /** 只在缺项时填默认值，真实抓到的值随后仍会覆盖 */
+    private static void putDefault(String field, String value) {
+        if (value == null || value.isEmpty()) return;
+        if (sFields.containsKey(field)) return;
+        put(field, value);
+    }
+
+    /** 随机十六进制串（SecureRandom） */
+    private static String randomHex(int chars) {
+        try {
+            byte[] buf = new byte[chars / 2];
+            new SecureRandom().nextBytes(buf);
+            StringBuilder sb = new StringBuilder();
+            for (byte x : buf) {
+                sb.append(Character.forDigit((x >> 4) & 0xF, 16));
+                sb.append(Character.forDigit(x & 0xF, 16));
+            }
+            return sb.toString();
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 兼容新旧 API 的版本号读取 */
+    private static long appVersionCode(PackageInfo pi) {
+        try {
+            if (Build.VERSION.SDK_INT >= 28) {
+                return pi.getLongVersionCode();
+            }
+        } catch (Throwable ignored) {
+        }
+        return pi.versionCode;
     }
 
     // ---------------------------------------------------------------- 第一路：okhttp
@@ -445,6 +572,30 @@ public class HookMain implements IXposedHookLoadPackage {
             });
         } catch (Throwable t) {
             log("hook getAll 失败: " + t);
+        }
+
+        // 4) 写入侧兜底（对应 iOS JDCK.dylib 的 setObject:forKey: hook）：
+        //    京东写 SP 时同步采集，不依赖它之后再读
+        try {
+            Class<?> editor = XposedHelpers.findClass(
+                    "android.app.SharedPreferencesImpl$EditorImpl", lpparam.classLoader);
+            XposedHelpers.findAndHookMethod(editor, "putString",
+                    String.class, String.class, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            String key = (String) param.args[0];
+                            String value = (String) param.args[1];
+                            if (key == null || value == null) return;
+                            putKnown(key, value);
+                            scanKv(value);
+                            scanJdd(value);
+                            scanUnionId(value);
+                            scanJsonKeys(value);
+                        }
+                    });
+            log("EditorImpl putString hook 安装成功");
+        } catch (Throwable t) {
+            log("hook putString 失败: " + t);
         }
     }
 
