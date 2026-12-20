@@ -23,10 +23,15 @@ import android.webkit.WebView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
 import java.net.URLDecoder;
 import java.security.SecureRandom;
 import java.util.Map;
+import java.util.Properties;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -105,6 +110,9 @@ public class HookMain implements IXposedHookLoadPackage {
     private static volatile boolean sOverlayFailed = false;
     /** 初始化只跑一次：防止京东启动流程里 onCreate 触发多次导致重复建窗 */
     private static volatile boolean sInitDone = false;
+    /** 最近创建的 WebView（系统 / X5），用于直读 WebSettings 里的自定义 UA */
+    private static WeakReference<WebView> sLastWebView = null;
+    private static WeakReference<Object> sLastX5WebView = null;
 
     /** UA 里兜底提取 build / clientVersion 用 */
     private static final Pattern P_APP_BUILD = Pattern.compile("appBuild/(\\d{5,8})");
@@ -633,6 +641,8 @@ public class HookMain implements IXposedHookLoadPackage {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
                         final WebView wv = (WebView) param.thisObject;
+                        // 记下实例，供定时任务直读 WebSettings 里的自定义 UA
+                        sLastWebView = new WeakReference<>(wv);
                         new Handler(Looper.getMainLooper()).post(new Runnable() {
                             @Override
                             public void run() {
@@ -670,6 +680,26 @@ public class HookMain implements IXposedHookLoadPackage {
                     String.class, Map.class, injectHook);
         } catch (Throwable t) {
             log("hook loadUrl(String,Map) 失败: " + t);
+        }
+
+        // 3) 京东往 WebView 设置自定义 UA（含 ep 指纹段）的瞬间截获。
+        //    WebSettings 是框架抽象类，此 hook 为 best-effort，不触发也不影响
+        //    定时任务直读 getUserAgentString 的兜底路径。
+        try {
+            Class<?> ws = XposedHelpers.findClass("android.webkit.WebSettings", null);
+            XposedHelpers.findAndHookMethod(ws, "setUserAgentString", String.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            String ua = (String) param.args[0];
+                            if (ua != null && ua.startsWith("jdapp;")) {
+                                put(F_UA, ua);
+                            }
+                        }
+                    });
+            log("WebSettings.setUserAgentString hook 安装成功");
+        } catch (Throwable t) {
+            log("hook setUserAgentString 失败: " + t);
         }
     }
 
@@ -721,6 +751,8 @@ public class HookMain implements IXposedHookLoadPackage {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
                         final Object wv = param.thisObject;
+                        // 记下实例，供定时任务直读 X5 WebSettings 里的自定义 UA
+                        sLastX5WebView = new WeakReference<>(wv);
                         new Handler(Looper.getMainLooper()).post(new Runnable() {
                             @Override
                             public void run() {
@@ -779,8 +811,38 @@ public class HookMain implements IXposedHookLoadPackage {
         }
     }
 
-    /** 主动从 WebView 的 Cookie 管理器里拉京东域 cookie */
+    /** 主动从 WebView 的 Cookie 管理器里拉京东域 cookie；同时直读 UA、合并跨进程字段 */
     private static void pullWebCookies() {
+        // 1) UA：从最近的 WebView 的 WebSettings 直接读。
+        //    京东会把带 ef/1;ep/%7B...%7D 指纹段的自定义 UA 设进 WebView，读出来就是完整原文
+        try {
+            WebView wv = sLastWebView == null ? null : sLastWebView.get();
+            if (wv != null) {
+                String ua = wv.getSettings().getUserAgentString();
+                if (ua != null) {
+                    put(F_UA, ua);
+                }
+            }
+        } catch (Throwable t) {
+            log("拉取 WebView UA 失败: " + t);
+        }
+        // 2) X5 WebView 同理
+        try {
+            Object x5 = sLastX5WebView == null ? null : sLastX5WebView.get();
+            if (x5 != null) {
+                Object settings = XposedHelpers.callMethod(x5, "getSettings");
+                if (settings != null) {
+                    Object ua = XposedHelpers.callMethod(settings, "getUserAgentString");
+                    if (ua instanceof String) {
+                        put(F_UA, (String) ua);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        // 3) 合并其它进程写入的共享字段（京东 WebView 常跑在子进程）
+        loadSharedFields();
+        // 4) cookie 库
         try {
             CookieManager cm = CookieManager.getInstance();
             if (cm == null) return;
@@ -803,8 +865,9 @@ public class HookMain implements IXposedHookLoadPackage {
     }
 
     /**
-     * 启动后定时拉 cookie 库（每 10 秒一次，最多 12 次，拿到 pt_key 即停）。
-     * pt_key 在登录后由京东同步进 WebView cookie 库，不开 H5 页面时只能主动拉。
+     * 启动后定时拉（每 10 秒一次，最多 18 次，pt_key 和 UA 都拿到即停）。
+     * pt_key 在登录后由京东同步进 WebView cookie 库；UA 由 WebSettings 直读，
+     * 不开 H5 页面时只能主动拉。
      */
     private static void scheduleCookiePulls() {
         final Runnable[] holder = new Runnable[1];
@@ -813,20 +876,91 @@ public class HookMain implements IXposedHookLoadPackage {
             @Override
             public void run() {
                 pullWebCookies();
-                if (sFields.containsKey(F_PT_KEY)) {
-                    log("定时拉取 cookie：已拿到 pt_key，停止");
+                if (sFields.containsKey(F_PT_KEY) && sFields.containsKey(F_UA)) {
+                    log("定时拉取：已拿到 pt_key 和 UA，停止");
                     return;
                 }
-                if (attempt[0]++ < 12) {
+                if (attempt[0]++ < 18) {
                     new Handler(Looper.getMainLooper())
                             .postDelayed(holder[0], 10000);
                 } else {
-                    log("定时拉取 cookie：已达上限，等 WebView 打开后由注入路径兜底");
+                    log("定时拉取：已达上限，等 WebView 打开后由注入路径兜底");
                 }
             }
         };
         // 3 秒后开始（给 WebView 初始化留时间）
         new Handler(Looper.getMainLooper()).postDelayed(holder[0], 3000);
+    }
+
+    // ---------------------------------------------------------------- 跨进程共享
+
+    /**
+     * WebView 可能跑在子进程，各进程采集结果不互通。
+     * 参考 JDCK.dylib 的 state 文件做法：字段落到京东私有目录的文件，
+     * 主进程定期合并（<filesDir>/joyenvcopy_fields.prop）。
+     */
+    private static File sharedFieldsFile(Context ctx) {
+        return new File(ctx.getFilesDir(), "joyenvcopy_fields.prop");
+    }
+
+    private static void persistFields() {
+        try {
+            Context ctx = sAppContext;
+            if (ctx == null) return;
+            Properties p = new Properties();
+            p.putAll(sFields);
+            FileOutputStream fos = null;
+            try {
+                fos = new FileOutputStream(sharedFieldsFile(ctx));
+                p.store(fos, "joyenvcopy");
+            } finally {
+                if (fos != null) {
+                    try {
+                        fos.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            log("写字段文件失败: " + t);
+        }
+    }
+
+    /** 主进程合并共享文件里其它进程写下的字段 */
+    private static void loadSharedFields() {
+        try {
+            Context ctx = sAppContext;
+            if (ctx == null) return;
+            File f = sharedFieldsFile(ctx);
+            if (!f.exists()) return;
+            Properties p = new Properties();
+            FileInputStream fis = null;
+            try {
+                fis = new FileInputStream(f);
+                p.load(fis);
+            } finally {
+                if (fis != null) {
+                    try {
+                        fis.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            boolean added = false;
+            for (String k : p.stringPropertyNames()) {
+                String v = p.getProperty(k);
+                if (v == null || v.isEmpty() || sFields.containsKey(k)) continue;
+                sFields.put(k, v);
+                log("从共享文件合并 " + k + " (len=" + v.length() + ")");
+                added = true;
+            }
+            if (added) {
+                tryAssemble();
+                updateOverlay();
+            }
+        } catch (Throwable t) {
+            log("读字段文件失败: " + t);
+        }
     }
 
     /**
@@ -1129,6 +1263,8 @@ public class HookMain implements IXposedHookLoadPackage {
 
         sFields.put(field, v);
         log("收集到 " + field + " (len=" + v.length() + ")");
+        // 跨进程共享：落文件，供主进程合并
+        persistFields();
 
         // UA 兜底：build / clientVersion 没单独拿到时，从 UA 里解析
         if (F_UA.equals(field)) {
