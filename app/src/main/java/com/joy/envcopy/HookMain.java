@@ -128,6 +128,8 @@ public class HookMain implements IXposedHookLoadPackage {
             Pattern.CASE_INSENSITIVE);
     /** tttparams=带干扰前缀的 base64 JSON，里面带定位（un_area / gLng / gLat） */
     private static final Pattern P_TTTPARAMS = Pattern.compile("tttparams=([^&\\s\"'\\]]+)");
+    /** JS 桥回传的 URL 编码 UA：ua=encodeURIComponent(navigator.userAgent) */
+    private static final Pattern P_ENC_UA = Pattern.compile("ua=([^&\\s\"']+)");
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
@@ -383,13 +385,8 @@ public class HookMain implements IXposedHookLoadPackage {
                 String build = String.valueOf(appVersionCode(pi));
                 putDefault(F_BUILD, build);
                 putDefault(F_CLIENT, pi.versionName);
-                if (!sFields.containsKey(F_UA)) {
-                    // 真实安卓 UA 格式（抓包确认）：jdapp;android;15.10.50;;;M/5.0;appBuild/102649;...
-                    String ua = "jdapp;android;" + pi.versionName + ";;;M/5.0;appBuild/" + build
-                            + ";jdSupportDarkMode/0;lang/zh_CN;site/CN;Mozilla/5.0 (Linux; Android "
-                            + Build.VERSION.RELEASE + "; " + Build.MODEL + ")";
-                    putDefault(F_UA, ua);
-                }
+                // UA 不合成：必须用带 ef/1;ep/%7B...%7D 指纹段的真实 UA
+                //（JDOOOK 一致性校验需要），等 H5 的 navigator.userAgent 或请求头回传
             } catch (Throwable t) {
                 log("读取京东包信息失败: " + t);
             }
@@ -854,7 +851,7 @@ public class HookMain implements IXposedHookLoadPackage {
             + "send(s);}catch(e){}return f.apply(this,arguments);};}"
             + "if(navigator.sendBeacon){var sb=navigator.sendBeacon.bind(navigator);"
             + "navigator.sendBeacon=function(u,b){try{send('beacon body='+bodyStr(b)+' &url='+u+' &cookie='+(document.cookie||''));}catch(e){}return sb(u,b);};}"
-            + "try{send('init cookie='+(document.cookie||''));}catch(e){}"
+            + "try{send('init ua='+encodeURIComponent(navigator.userAgent)+' cookie='+(document.cookie||''));}catch(e){}"
             + "})();";
 
     /**
@@ -942,6 +939,8 @@ public class HookMain implements IXposedHookLoadPackage {
             case "lng": case "longitude": put(F_LNG, value); break;
             case "lat": case "latitude": put(F_LAT, value); break;
             case "unionid": put(F_UNION, value); break;
+            case "user-agent": case "useragent": case "user_agent": case "ua":
+                put(F_UA, value); break;
             default: break;
         }
     }
@@ -968,8 +967,28 @@ public class HookMain implements IXposedHookLoadPackage {
         findToken(src, "area", F_AREA);
         findToken(src, "lng", F_LNG);
         findToken(src, "lat", F_LAT);
+        // UA（SP / 回传文本里可能带）
+        findToken(src, "user-agent", F_UA);
+        // JS 桥回传的 URL 编码 UA（ua=%E5...）
+        scanEncUa(src);
         // tttparams（referer/正文里的带干扰 base64，含定位）
         scanTttparams(src);
+    }
+
+    /** JS 桥回传的 URL 编码 UA：解码后原样入库（含 ep 指纹段） */
+    private static void scanEncUa(String src) {
+        if (src == null || src.length() < 10) return;
+        Matcher m = P_ENC_UA.matcher(src);
+        while (m.find()) {
+            String enc = m.group(1);
+            try {
+                String ua = URLDecoder.decode(enc, "UTF-8");
+                if (ua.startsWith("jdapp;")) {
+                    put(F_UA, ua);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     /** 找 token=（忽略大小写），取到分隔符为止的值 */
@@ -1096,6 +1115,13 @@ public class HookMain implements IXposedHookLoadPackage {
         if (rawValue == null) return;
         String v = rawValue.trim();
         if (v.isEmpty()) return;
+        // 按 JDOOOK 规则按「值前缀」纠正归属，防止同名串污染对方：
+        // jdd01 开头一律是 wg-sdk-token，其余 jdd 串一律是 x-api-eid-token
+        if (F_EID.equals(field) && v.startsWith("jdd01")) {
+            field = F_WG;
+        } else if (F_WG.equals(field) && v.startsWith("jdd") && !v.startsWith("jdd01")) {
+            field = F_EID;
+        }
         if (!validate(field, v)) return;
 
         String old = sFields.get(field);
