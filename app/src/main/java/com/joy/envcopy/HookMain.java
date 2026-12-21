@@ -1388,13 +1388,12 @@ public class HookMain implements IXposedHookLoadPackage {
         Matcher m = P_JDD_TOKEN.matcher(src);
         while (m.find()) {
             String v = m.group();
-            // 只认两种前缀：jdd01 = wg-sdk-token，jdd03 = x-api-eid-token；
-            // jdd02 等其它形态来源不明，一律不采，宁缺勿错
+            // 没有来源名时按前缀分：jdd01 = wg，其它 jdd = eid（JDOOOK README 规则）
             if (v.startsWith("jdd01")) {
                 if (!sFields.containsKey(F_WG)) {
                     put(F_WG, v);
                 }
-            } else if (v.startsWith("jdd03")) {
+            } else {
                 if (!sFields.containsKey(F_EID)) {
                     put(F_EID, v);
                 }
@@ -1473,12 +1472,12 @@ public class HookMain implements IXposedHookLoadPackage {
         if (rawValue == null) return;
         String v = rawValue.trim();
         if (v.isEmpty()) return;
-        // 按「值前缀」纠正归属：jdd01 = wg-sdk-token，jdd03 = x-api-eid-token。
-        // 其它 jdd0x 形态（如 jdd02）来源不明，标记后由 validate 丢弃，不乱归
-        if (v.matches("^jdd\\d{2}.*") && (F_EID.equals(field) || F_WG.equals(field))) {
-            if (v.startsWith("jdd01")) {
+        // 按 JDOOOK README：wg-sdk-token 是 jdd01 开头；x-api-eid-token 是 jdd 开头（不限 jdd03）。
+        // 来源名明确时以来源为准，只纠正明显冲突的（jdd01 不能当 eid、非 jdd01 不能当 wg）
+        if (v.startsWith("jdd")) {
+            if (F_EID.equals(field) && v.startsWith("jdd01")) {
                 field = F_WG;
-            } else if (v.startsWith("jdd03")) {
+            } else if (F_WG.equals(field) && !v.startsWith("jdd01")) {
                 field = F_EID;
             }
         }
@@ -1541,8 +1540,8 @@ public class HookMain implements IXposedHookLoadPackage {
                 // 32~40 位十六进制
                 return v.matches("[0-9a-fA-F]{32,40}");
             case F_EID:
-                // 实测 cookie 里的 eid 是 jdd03 开头，长度 100~400
-                return v.startsWith("jdd03") && v.length() >= 100 && v.length() <= 400;
+                // JDOOOK README：jdd 开头，长度 100~400
+                return v.startsWith("jdd") && v.length() >= 100 && v.length() <= 400;
             case F_WG:
                 // wg-sdk-token 只认 jdd01 开头，长度至少 100
                 return v.startsWith("jdd01") && v.length() >= 100;
