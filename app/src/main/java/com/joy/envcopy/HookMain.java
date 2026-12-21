@@ -158,6 +158,12 @@ public class HookMain implements IXposedHookLoadPackage {
     private static final Pattern P_TTTPARAMS = Pattern.compile("tttparams=([^&\\s\"'\\]]+)");
     /** JS 桥回传的 URL 编码 UA：ua=encodeURIComponent(navigator.userAgent) */
     private static final Pattern P_ENC_UA = Pattern.compile("ua=([^&\\s\"']+)");
+    /**
+     * 磁盘扫描用的完整 UA 匹配：jdapp; 开头、80~600 个可打印字符
+     * （用于直接扫京东 shared_prefs/databases 里存盘的 UA，不依赖运行时调用）
+     */
+    private static final Pattern P_SP_UA =
+            Pattern.compile("jdapp;[^\\x00-\\x08\\x0a-\\x1f\"<>]{80,600}");
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
@@ -440,7 +446,7 @@ public class HookMain implements IXposedHookLoadPackage {
             } catch (Throwable t) {
                 log("读取京东包信息失败: " + t);
             }
-            log("设备参数合成完成: uuid/d_brand/d_model/osVersion/build/clientVersion/UA 兜底就绪");
+            log("设备参数合成完成: uuid/d_brand/d_model/osVersion/build/clientVersion 已兜底");
         } catch (Throwable t) {
             log("设备参数合成失败: " + t);
         }
@@ -855,6 +861,11 @@ public class HookMain implements IXposedHookLoadPackage {
 
     /** 主动从 WebView 的 Cookie 管理器里拉京东域 cookie；同时直读 UA、合并跨进程字段 */
     private static void pullWebCookies() {
+        // 0) 磁盘扫描：UA 还缺时，每 4 轮扫一次京东本地 SP/DB 文件（存盘的 UA 直接命中）
+        sPullTick++;
+        if (!sFields.containsKey(F_UA) && sPullTick % 4 == 1) {
+            scanSpFiles();
+        }
         // 1) UA：从最近的 WebView 的 WebSettings 直接读。
         //    京东会把带 ef/1;ep/%7B...%7D 指纹段的自定义 UA 设进 WebView，读出来就是完整原文
         try {
@@ -911,6 +922,68 @@ public class HookMain implements IXposedHookLoadPackage {
             }
         } catch (Throwable t) {
             log("拉取 WebView cookie 失败: " + t);
+        }
+    }
+
+    /** 拉取轮次计数（磁盘扫描节流用） */
+    private static int sPullTick = 0;
+
+    /**
+     * 直接扫京东本地存储文件找完整 UA（jdapp; 开头）。
+     * UA 会出现在两类地方：WebView 的 WebSettings（需要实例）和原生请求头
+     * （混淆 okhttp，hook 不上）；若京东把它存了盘，这里直接命中。
+     * 扫 shared_prefs/*.xml 与 databases/*（单文件 ≤5MB）。
+     */
+    private static void scanSpFiles() {
+        try {
+            Context ctx = sAppContext;
+            if (ctx == null) return;
+            String dataDir = ctx.getApplicationInfo() != null
+                    ? ctx.getApplicationInfo().dataDir : null;
+            if (dataDir == null) return;
+            File[] dirs = {new File(dataDir, "shared_prefs"), new File(dataDir, "databases")};
+            int hits = 0;
+            for (File dir : dirs) {
+                File[] files = dir.listFiles();
+                if (files == null) continue;
+                for (File f : files) {
+                    if (!f.isFile() || f.length() == 0 || f.length() > 5 * 1024 * 1024) continue;
+                    try {
+                        String s = new String(readFileBytes(f), "UTF-8");
+                        Matcher m = P_SP_UA.matcher(s);
+                        if (m.find()) {
+                            hits++;
+                            put(F_UA, m.group());
+                        }
+                    } catch (Throwable ignored) {
+                        // 单个文件读不了就跳过
+                    }
+                }
+            }
+            log("磁盘扫描完成，命中 UA 的文件数=" + hits);
+        } catch (Throwable t) {
+            log("扫描本地文件失败: " + t);
+        }
+    }
+
+    private static byte[] readFileBytes(File f) throws Exception {
+        FileInputStream fis = null;
+        try {
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            fis = new FileInputStream(f);
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = fis.read(buf)) > 0) {
+                bos.write(buf, 0, n);
+            }
+            return bos.toByteArray();
+        } finally {
+            if (fis != null) {
+                try {
+                    fis.close();
+                } catch (Throwable ignored) {
+                }
+            }
         }
     }
 
