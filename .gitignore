@@ -20,3 +20,7 @@ local.properties
 # 它们被 ! 规则显式保留
 !gradle/wrapper/gradle-wrapper.jar
 !app/libs/*.jar
+
+# 固定签名密钥（已存 GitHub Secrets，不进仓库）
+release.keystore
+*.keystore

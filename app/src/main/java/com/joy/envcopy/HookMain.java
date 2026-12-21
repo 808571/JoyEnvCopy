@@ -1045,9 +1045,18 @@ public class HookMain implements IXposedHookLoadPackage {
                     try {
                         String s = new String(readFileBytes(f), "UTF-8");
                         Matcher m = P_SP_UA.matcher(s);
-                        if (m.find()) {
+                        // 同一文件可能有多条 UA（含/不含 ep 指纹段），取最长的（最完整）
+                        String best = null;
+                        while (m.find()) {
+                            String cand = m.group();
+                            if (best == null || cand.length() > best.length()) {
+                                best = cand;
+                            }
+                        }
+                        if (best != null) {
                             hits++;
-                            put(F_UA, m.group());
+                            log("磁盘命中 UA 候选 len=" + best.length() + " " + brief(best));
+                            put(F_UA, best);
                         }
                     } catch (Throwable ignored) {
                         // 单个文件读不了就跳过
@@ -1473,6 +1482,8 @@ public class HookMain implements IXposedHookLoadPackage {
 
         String old = sFields.get(field);
         if (v.equals(old)) return; // 已有同值，去重
+        // UA 取更完整的（含 ep 指纹段的更长版本优先，不被短版覆盖）
+        if (F_UA.equals(field) && old != null && v.length() <= old.length()) return;
 
         sFields.put(field, v);
         log("收集到 " + field + " (len=" + v.length() + ")");
@@ -1511,7 +1522,10 @@ public class HookMain implements IXposedHookLoadPackage {
      * 按 JDOOOK README 的字段要求做形态校验，不合格的值直接丢弃。
      */
     private static boolean validate(String field, String v) {
-        if (v.length() > 512) return false;
+        // UA 带 ef/1;ep/%7B...%7D 指纹段时约 590 字符，上限单独放到 2048；
+        // 其它字段维持 512 的防御性上限
+        int maxLen = F_UA.equals(field) ? 2048 : 512;
+        if (v.length() > maxLen) return false;
         switch (field) {
             case F_PT_KEY:
                 return v.length() >= 20 && v.indexOf(' ') < 0;
