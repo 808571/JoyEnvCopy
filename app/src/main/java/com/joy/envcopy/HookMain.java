@@ -1048,7 +1048,7 @@ public class HookMain implements IXposedHookLoadPackage {
                         // 同一文件可能有多条 UA（含/不含 ep 指纹段），取最长的（最完整）
                         String best = null;
                         while (m.find()) {
-                            String cand = m.group();
+                            String cand = unescapeJson(m.group());
                             if (best == null || cand.length() > best.length()) {
                                 best = cand;
                             }
@@ -1472,6 +1472,10 @@ public class HookMain implements IXposedHookLoadPackage {
         if (rawValue == null) return;
         String v = rawValue.trim();
         if (v.isEmpty()) return;
+        // 兜底：任何来源的 UA 若带 JSON 转义的 "\/"（M\/5.0），先还原成 "/"
+        if (F_UA.equals(field) && v.contains("\\/")) {
+            v = v.replace("\\/", "/");
+        }
         // 按 JDOOOK README：wg-sdk-token 是 jdd01 开头；x-api-eid-token 是 jdd 开头（不限 jdd03）。
         // 来源名明确时以来源为准，只纠正明显冲突的（jdd01 不能当 eid、非 jdd01 不能当 wg）
         if (v.startsWith("jdd")) {
@@ -1616,6 +1620,47 @@ public class HookMain implements IXposedHookLoadPackage {
             if (!sFields.containsKey(r)) {
                 if (sb.length() > 0) sb.append(",");
                 sb.append(r);
+            }
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 反转义 JSON 字符串转义。UA 现在多从京东存盘的 JSON 文件里抠出来，
+     * 其中 "/" 会被写成 "\/"（如 M\/5.0、appBuild\/102649），原样复制出去会导致
+     * JDOOOK 解析出带反斜杠的畸形 UA。只处理 JSON 标准转义，其它原样保留。
+     */
+    private static String unescapeJson(String s) {
+        if (s == null || s.indexOf('\\') < 0) return s;
+        StringBuilder sb = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c != '\\' || i + 1 >= s.length()) {
+                sb.append(c);
+                continue;
+            }
+            char n = s.charAt(++i);
+            switch (n) {
+                case '/': sb.append('/'); break;
+                case '"': sb.append('"'); break;
+                case '\\': sb.append('\\'); break;
+                case 'n': sb.append('\n'); break;
+                case 'r': sb.append('\r'); break;
+                case 't': sb.append('\t'); break;
+                case 'b': sb.append('\b'); break;
+                case 'f': sb.append('\f'); break;
+                case 'u':
+                    if (i + 4 < s.length()) {
+                        try {
+                            sb.append((char) Integer.parseInt(s.substring(i + 1, i + 5), 16));
+                            i += 4;
+                            break;
+                        } catch (Throwable ignored) {
+                            // 不是合法的 4 位十六进制转义，原样保留
+                        }
+                    }
+                default:
+                    sb.append(c).append(n);
             }
         }
         return sb.toString();
