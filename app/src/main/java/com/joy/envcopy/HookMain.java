@@ -161,11 +161,11 @@ public class HookMain implements IXposedHookLoadPackage {
     /** JS 桥回传的 URL 编码 UA：ua=encodeURIComponent(navigator.userAgent) */
     private static final Pattern P_ENC_UA = Pattern.compile("ua=([^&\\s\"']+)");
     /**
-     * 磁盘扫描用的完整 UA 匹配：jdapp; 开头、80~600 个可打印字符
-     * （用于直接扫京东 shared_prefs/databases 里存盘的 UA，不依赖运行时调用）
+     * 磁盘扫描用的完整 UA 匹配：jdapp; 开头、80~2000 个可打印字符
+     * （完整 UA 含 ep 指纹段 + AppleWebKit/DongWebView 尾部约 630 字符，上限不能低）
      */
     private static final Pattern P_SP_UA =
-            Pattern.compile("jdapp;[^\\x00-\\x08\\x0a-\\x1f\"<>]{80,600}");
+            Pattern.compile("jdapp;[^\\x00-\\x08\\x0a-\\x1f\"<>]{80,2000}");
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
@@ -1388,13 +1388,13 @@ public class HookMain implements IXposedHookLoadPackage {
         Matcher m = P_JDD_TOKEN.matcher(src);
         while (m.find()) {
             String v = m.group();
-            if (v.startsWith("jdd01")) {
-                if (!sFields.containsKey(F_WG)) {
-                    put(F_WG, v);
-                }
-            } else {
+            if (v.startsWith("jdd03")) {
                 if (!sFields.containsKey(F_EID)) {
                     put(F_EID, v);
+                }
+            } else {
+                if (!sFields.containsKey(F_WG)) {
+                    put(F_WG, v);
                 }
             }
         }
@@ -1472,10 +1472,11 @@ public class HookMain implements IXposedHookLoadPackage {
         String v = rawValue.trim();
         if (v.isEmpty()) return;
         // 按 JDOOOK 规则按「值前缀」纠正归属，防止同名串污染对方：
-        // jdd01 开头一律是 wg-sdk-token，其余 jdd 串一律是 x-api-eid-token
-        if (F_EID.equals(field) && v.startsWith("jdd01")) {
+        // 实测 cookie 里的 eid 是 jdd03 开头；jdd01 / jdd02 等其它 jdd 串都是 wg-sdk-token
+        boolean isEidPrefix = v.startsWith("jdd03");
+        if (!isEidPrefix && v.matches("^jdd\\d{2}.*") && (F_EID.equals(field) || F_WG.equals(field))) {
             field = F_WG;
-        } else if (F_WG.equals(field) && v.startsWith("jdd") && !v.startsWith("jdd01")) {
+        } else if (isEidPrefix && F_WG.equals(field)) {
             field = F_EID;
         }
         if (!validate(field, v)) return;
@@ -1537,11 +1538,11 @@ public class HookMain implements IXposedHookLoadPackage {
                 // 32~40 位十六进制
                 return v.matches("[0-9a-fA-F]{32,40}");
             case F_EID:
-                // jdd 开头，长度 100~400
-                return v.startsWith("jdd") && v.length() >= 100 && v.length() <= 400;
+                // 实测 cookie 里的 eid 是 jdd03 开头，长度 100~400
+                return v.startsWith("jdd03") && v.length() >= 100 && v.length() <= 400;
             case F_WG:
-                // jdd01 开头，长度至少 100
-                return v.startsWith("jdd01") && v.length() >= 100;
+                // wg-sdk-token 实测有 jdd01 / jdd02 两种前缀，长度至少 100
+                return v.matches("^jdd0[12].*") && v.length() >= 100;
             case F_BRAND:
             case F_MODEL:
                 return isPlainTextDevice(v);
