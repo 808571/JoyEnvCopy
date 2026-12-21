@@ -7,19 +7,25 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.graphics.PixelFormat;
+import android.graphics.Typeface;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
 import android.util.AttributeSet;
 import android.util.Base64;
+import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebView;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -30,6 +36,10 @@ import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
 import java.net.URLDecoder;
 import java.security.SecureRandom;
+import java.text.SimpleDateFormat;
+import java.util.ArrayDeque;
+import java.util.Date;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.ConcurrentHashMap;
@@ -114,6 +124,16 @@ public class HookMain implements IXposedHookLoadPackage {
     private static WeakReference<WebView> sLastWebView = null;
     private static WeakReference<Object> sLastX5WebView = null;
 
+    // ---------------------------------------------------------------- 内建日志
+
+    /** 日志环形缓冲（悬浮窗点开可看、可复制，不用连 adb） */
+    private static final ArrayDeque<String> sLogBuf = new ArrayDeque<>();
+    private static final Object sLogLock = new Object();
+    /** 当前进程短名（main / :web 之类），写进日志便于区分跨进程行为 */
+    private static String sProcTag = "main";
+    /** 日志面板窗口（防重复打开） */
+    private static View sLogPanelView = null;
+
     /** UA 里兜底提取 build / clientVersion 用 */
     private static final Pattern P_APP_BUILD = Pattern.compile("appBuild/(\\d{5,8})");
     private static final Pattern P_UA_VERSION = Pattern.compile("^jdapp;[^;]+;([^;]+);");
@@ -147,6 +167,11 @@ public class HookMain implements IXposedHookLoadPackage {
         log("进入京东进程: " + lpparam.processName);
         sIsMain = lpparam.processName == null
                 || TARGET_PACKAGE.equals(lpparam.processName);
+        // 进程短名，写日志用（main / :web / :push...）
+        String pn = lpparam.processName;
+        sProcTag = sIsMain ? "main"
+                : (pn.length() > TARGET_PACKAGE.length()
+                ? pn.substring(TARGET_PACKAGE.length()) : pn);
 
         // 0) 拿到 Application，用于弹 Toast / 写剪贴板
         hookApplication(lpparam);
@@ -237,11 +262,13 @@ public class HookMain implements IXposedHookLoadPackage {
                     // 关闭窗口动画：部分 ROM 上高频拖动会留残影/出现多个幻影窗口
                     lp.windowAnimations = 0;
 
-                    // 参考 JDCK.dylib 的 onPan: 悬浮球，支持拖动
+                    // 参考 JDCK.dylib 的 onPan: 悬浮球，支持拖动；轻点（未拖动）打开日志面板
                     final WindowManager finalWm = wm;
                     tv.setOnTouchListener(new View.OnTouchListener() {
                         private float downRawX, downRawY;
                         private int startLpX, startLpY;
+                        private long downTime;
+                        private boolean moved;
 
                         @Override
                         public boolean onTouch(View v, MotionEvent ev) {
@@ -251,13 +278,28 @@ public class HookMain implements IXposedHookLoadPackage {
                                     downRawY = ev.getRawY();
                                     startLpX = lp.x;
                                     startLpY = lp.y;
+                                    downTime = System.currentTimeMillis();
+                                    moved = false;
                                     return true;
                                 case MotionEvent.ACTION_MOVE:
-                                    lp.x = startLpX + (int) (ev.getRawX() - downRawX);
-                                    lp.y = startLpY + (int) (ev.getRawY() - downRawY);
-                                    try {
-                                        finalWm.updateViewLayout(v, lp);
-                                    } catch (Throwable ignored) {
+                                    float dx = ev.getRawX() - downRawX;
+                                    float dy = ev.getRawY() - downRawY;
+                                    if (Math.abs(dx) > 12 || Math.abs(dy) > 12) {
+                                        moved = true;
+                                    }
+                                    if (moved) {
+                                        lp.x = startLpX + (int) dx;
+                                        lp.y = startLpY + (int) dy;
+                                        try {
+                                            finalWm.updateViewLayout(v, lp);
+                                        } catch (Throwable ignored) {
+                                        }
+                                    }
+                                    return true;
+                                case MotionEvent.ACTION_UP:
+                                    // 未拖动 + 短按 = 点击 → 打开日志面板
+                                    if (!moved && System.currentTimeMillis() - downTime < 600) {
+                                        openLogPanel();
                                     }
                                     return true;
                                 default:
@@ -316,7 +358,7 @@ public class HookMain implements IXposedHookLoadPackage {
         if (miss.length() == 0) {
             return "✅ " + got + "/" + REQUIRED.length + " 已复制 JD_COOKIE";
         }
-        return got + "/" + REQUIRED.length + " 缺: " + miss;
+        return got + "/" + REQUIRED.length + " 缺: " + miss + "\n（点我看日志）";
     }
 
     /** 必填字段的短显示名 */
@@ -819,9 +861,15 @@ public class HookMain implements IXposedHookLoadPackage {
             WebView wv = sLastWebView == null ? null : sLastWebView.get();
             if (wv != null) {
                 String ua = wv.getSettings().getUserAgentString();
+                log("系统WebView UA=" + brief(ua));
+                if (ua != null && !ua.startsWith("jdapp;")) {
+                    log("UA 非 jdapp 开头，丢弃（京东可能尚未设置自定义 UA）");
+                }
                 if (ua != null) {
                     put(F_UA, ua);
                 }
+            } else {
+                log("尚无 WebView 实例，无法直读 UA");
             }
         } catch (Throwable t) {
             log("拉取 WebView UA 失败: " + t);
@@ -833,12 +881,14 @@ public class HookMain implements IXposedHookLoadPackage {
                 Object settings = XposedHelpers.callMethod(x5, "getSettings");
                 if (settings != null) {
                     Object ua = XposedHelpers.callMethod(settings, "getUserAgentString");
+                    log("X5 WebView UA=" + brief(ua));
                     if (ua instanceof String) {
                         put(F_UA, (String) ua);
                     }
                 }
             }
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            log("拉取 X5 UA 失败: " + t);
         }
         // 3) 合并其它进程写入的共享字段（京东 WebView 常跑在子进程）
         loadSharedFields();
@@ -865,13 +915,13 @@ public class HookMain implements IXposedHookLoadPackage {
     }
 
     /**
-     * 启动后定时拉（每 10 秒一次，最多 18 次，pt_key 和 UA 都拿到即停）。
-     * pt_key 在登录后由京东同步进 WebView cookie 库；UA 由 WebSettings 直读，
-     * 不开 H5 页面时只能主动拉。
+     * 启动后定时拉：前 18 次每 10 秒，之后降频到每 30 秒，
+     * 直到 pt_key 和 UA 都拿到才停。
+     * pt_key 在登录后由京东同步进 WebView cookie 库；UA 由 WebSettings 直读。
      */
     private static void scheduleCookiePulls() {
         final Runnable[] holder = new Runnable[1];
-        final int[] attempt = {0};
+        final int[] fast = {0};
         holder[0] = new Runnable() {
             @Override
             public void run() {
@@ -880,12 +930,8 @@ public class HookMain implements IXposedHookLoadPackage {
                     log("定时拉取：已拿到 pt_key 和 UA，停止");
                     return;
                 }
-                if (attempt[0]++ < 18) {
-                    new Handler(Looper.getMainLooper())
-                            .postDelayed(holder[0], 10000);
-                } else {
-                    log("定时拉取：已达上限，等 WebView 打开后由注入路径兜底");
-                }
+                long delay = (fast[0]++ < 18) ? 10000 : 30000;
+                new Handler(Looper.getMainLooper()).postDelayed(holder[0], delay);
             }
         };
         // 3 秒后开始（给 WebView 初始化留时间）
@@ -1450,7 +1496,199 @@ public class HookMain implements IXposedHookLoadPackage {
         });
     }
 
+    // ---------------------------------------------------------------- 日志（悬浮窗内可看可复制）
+
     private static void log(String msg) {
         XposedBridge.log(TAG + ": " + msg);
+        try {
+            String line = new SimpleDateFormat("HH:mm:ss", Locale.US)
+                    .format(new Date()) + " " + sProcTag + " " + msg;
+            synchronized (sLogLock) {
+                sLogBuf.addLast(line);
+                while (sLogBuf.size() > 400) {
+                    sLogBuf.removeFirst();
+                }
+            }
+            appendLogFile(line);
+        } catch (Throwable ignored) {
+            // 日志自身不允许影响主流程
+        }
+    }
+
+    /** 追加到共享日志文件（所有进程共写，悬浮窗点开可看） */
+    private static void appendLogFile(String line) {
+        FileOutputStream fos = null;
+        try {
+            Context ctx = sAppContext;
+            if (ctx == null) return;
+            File f = new File(ctx.getFilesDir(), "joyenvcopy.log");
+            if (f.length() > 512 * 1024) {
+                // 超过 512KB 重新记，避免无限膨胀
+                f.delete();
+            }
+            fos = new FileOutputStream(f, true);
+            fos.write((line + "\n").getBytes("UTF-8"));
+        } catch (Throwable ignored) {
+        } finally {
+            if (fos != null) {
+                try {
+                    fos.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    /** 读共享日志文件的最后 300 行（含其它进程写的） */
+    private static String readLogFile() {
+        FileInputStream fis = null;
+        try {
+            Context ctx = sAppContext;
+            if (ctx == null) return "";
+            File f = new File(ctx.getFilesDir(), "joyenvcopy.log");
+            if (!f.exists()) return "";
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            fis = new FileInputStream(f);
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = fis.read(buf)) > 0) {
+                bos.write(buf, 0, n);
+            }
+            String all = new String(bos.toByteArray(), "UTF-8");
+            String[] lines = all.split("\n");
+            int from = Math.max(0, lines.length - 300);
+            StringBuilder sb = new StringBuilder();
+            for (int i = from; i < lines.length; i++) {
+                sb.append(lines[i]).append('\n');
+            }
+            return sb.toString();
+        } catch (Throwable t) {
+            return "读日志失败: " + t;
+        } finally {
+            if (fis != null) {
+                try {
+                    fis.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    /** UA 诊断用的摘要（截断，避免日志过长） */
+    private static String brief(Object s) {
+        if (s == null) return "null";
+        String v = String.valueOf(s);
+        return "len=" + v.length() + " " + v.substring(0, Math.min(60, v.length()));
+    }
+
+    /**
+     * 日志面板（点悬浮窗弹出）：可滚动查看 + 一键复制到剪贴板。
+     * 也是普通 overlay 窗口，用京东自身的悬浮窗权限。
+     */
+    private static void openLogPanel() {
+        final Context ctx = sAppContext;
+        final WindowManager wm = sWm;
+        if (ctx == null || wm == null) {
+            log("无法打开日志面板：缺少 Context 或 WindowManager");
+            return;
+        }
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override
+            public void run() {
+                if (sLogPanelView != null) {
+                    // 已打开，先关掉再开（刷新内容）
+                    try {
+                        sWm.removeView(sLogPanelView);
+                    } catch (Throwable ignored) {
+                    }
+                    sLogPanelView = null;
+                }
+                try {
+                    LinearLayout root = new LinearLayout(ctx);
+                    root.setOrientation(LinearLayout.VERTICAL);
+                    root.setBackgroundColor(0xEE1E1E1E);
+                    root.setPadding(24, 18, 24, 18);
+
+                    // 标题行：标题 + 复制 + 关闭
+                    LinearLayout header = new LinearLayout(ctx);
+                    header.setOrientation(LinearLayout.HORIZONTAL);
+                    TextView title = new TextView(ctx);
+                    title.setText("JoyEnvCopy 日志");
+                    title.setTextColor(0xFFFFFFFF);
+                    title.setTextSize(12);
+                    header.addView(title, new LinearLayout.LayoutParams(
+                            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                    Button copyBtn = new Button(ctx);
+                    copyBtn.setText("复制");
+                    copyBtn.setTextSize(11);
+                    header.addView(copyBtn, new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT));
+                    Button closeBtn = new Button(ctx);
+                    closeBtn.setText("关闭");
+                    closeBtn.setTextSize(11);
+                    header.addView(closeBtn, new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT));
+                    root.addView(header, new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT));
+
+                    // 内容区
+                    ScrollView sv = new ScrollView(ctx);
+                    final TextView content = new TextView(ctx);
+                    content.setText(readLogFile());
+                    content.setTextColor(0xFFDDDDDD);
+                    content.setTextSize(9);
+                    content.setTypeface(Typeface.MONOSPACE);
+                    sv.addView(content, new ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT));
+                    root.addView(sv, new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+                    copyBtn.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            try {
+                                copyToClipboard(content.getText().toString());
+                                Toast.makeText(ctx, "日志已复制", Toast.LENGTH_SHORT).show();
+                            } catch (Throwable t) {
+                                log("复制日志失败: " + t);
+                            }
+                        }
+                    });
+                    closeBtn.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            try {
+                                if (sWm != null && sLogPanelView != null) {
+                                    sWm.removeView(sLogPanelView);
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                            sLogPanelView = null;
+                        }
+                    });
+
+                    DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
+                    WindowManager.LayoutParams plp = new WindowManager.LayoutParams();
+                    plp.width = (int) (dm.widthPixels * 0.9);
+                    plp.height = (int) (dm.heightPixels * 0.65);
+                    plp.type = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                            ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                            : WindowManager.LayoutParams.TYPE_PHONE;
+                    plp.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
+                    plp.format = PixelFormat.TRANSLUCENT;
+                    plp.gravity = Gravity.CENTER;
+                    plp.windowAnimations = 0;
+
+                    wm.addView(root, plp);
+                    sLogPanelView = root;
+                } catch (Throwable t) {
+                    log("打开日志面板失败: " + t);
+                }
+            }
+        });
     }
 }
