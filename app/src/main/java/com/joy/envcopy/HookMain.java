@@ -38,10 +38,12 @@ import java.net.URLDecoder;
 import java.security.SecureRandom;
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
+import java.util.Collections;
 import java.util.Date;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -731,8 +733,8 @@ public class HookMain implements IXposedHookLoadPackage {
         }
 
         // 3) 京东往 WebView 设置自定义 UA（含 ep 指纹段）的瞬间截获。
-        //    WebSettings 是框架抽象类，此 hook 为 best-effort，不触发也不影响
-        //    定时任务直读 getUserAgentString 的兜底路径。
+        //    注意：WebSettings 是框架抽象类，直接 hook 不会触发；
+        //    真正生效的是下面第 4 条「getSettings 拿具体类再动态补 hook」。
         try {
             Class<?> ws = XposedHelpers.findClass("android.webkit.WebSettings", null);
             XposedHelpers.findAndHookMethod(ws, "setUserAgentString", String.class,
@@ -748,6 +750,76 @@ public class HookMain implements IXposedHookLoadPackage {
             log("WebSettings.setUserAgentString hook 安装成功");
         } catch (Throwable t) {
             log("hook setUserAgentString 失败: " + t);
+        }
+
+        // 4) 关键路径：hook WebView.getSettings()，拿到运行时的具体实现类
+        //    （WebView 提供方类，抽象基类的 hook 够不着），再对具体类补
+        //    setUserAgentString / getUserAgentString —— 京东设自定义 UA 必命中
+        try {
+            XposedHelpers.findAndHookMethod(WebView.class, "getSettings", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        Object settings = param.getResult();
+                        if (settings == null) return;
+                        hookSettingsClass(settings.getClass());
+                        // 顺手读一次当前值
+                        Object ua = XposedHelpers.callMethod(settings, "getUserAgentString");
+                        if (ua instanceof String) {
+                            put(F_UA, (String) ua);
+                        }
+                    } catch (Throwable t) {
+                        log("getSettings 处理失败: " + t);
+                    }
+                }
+            });
+            log("WebView.getSettings hook 安装成功");
+        } catch (Throwable t) {
+            log("hook getSettings 失败: " + t);
+        }
+    }
+
+    /** 已动态补 hook 的 WebSettings 具体类（防重复） */
+    private static final Set<String> sHookedSettingsClasses =
+            Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+
+    /**
+     * 对 WebSettings 的具体实现类补 hook（set/getUserAgentString）。
+     * 具体类可能是 chromium 的 AwSettings 适配类或 X5 的实现，
+     * 拿到 Class 对象后 hook 不受类加载器限制。
+     */
+    private static void hookSettingsClass(Class<?> clazz) {
+        String cn = clazz.getName();
+        if (sHookedSettingsClasses.contains(cn)) return;
+        sHookedSettingsClasses.add(cn);
+        try {
+            XposedHelpers.findAndHookMethod(clazz, "setUserAgentString", String.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam p) {
+                            String ua = (String) p.args[0];
+                            log("捕获 setUserAgentString: " + brief(ua));
+                            if (ua != null && ua.startsWith("jdapp;")) {
+                                put(F_UA, ua);
+                            }
+                        }
+                    });
+            log("已动态 hook " + cn + ".setUserAgentString");
+        } catch (Throwable t) {
+            log("动态 hook " + cn + ".setUserAgentString 失败: " + t);
+        }
+        try {
+            XposedHelpers.findAndHookMethod(clazz, "getUserAgentString", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam p) {
+                    Object ua = p.getResult();
+                    if (ua instanceof String && ((String) ua).startsWith("jdapp;")) {
+                        put(F_UA, (String) ua);
+                    }
+                }
+            });
+        } catch (Throwable ignored) {
+            // get 版本 hook 失败不影响 set 版本
         }
     }
 
@@ -836,6 +908,28 @@ public class HookMain implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookMethod(x5, "loadUrl", String.class, Map.class, injectHook);
         } catch (Throwable t) {
             log("hook X5 loadUrl(String,Map) 失败: " + t);
+        }
+
+        // 3) X5 的 getSettings 同样动态补 hook（具体类 setUserAgentString/getUserAgentString）
+        try {
+            XposedHelpers.findAndHookMethod(x5, "getSettings", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        Object settings = param.getResult();
+                        if (settings == null) return;
+                        hookSettingsClass(settings.getClass());
+                        Object ua = XposedHelpers.callMethod(settings, "getUserAgentString");
+                        if (ua instanceof String) {
+                            put(F_UA, (String) ua);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            log("X5 getSettings hook 安装成功");
+        } catch (Throwable ignored) {
+            // X5 无此方法时静默
         }
     }
 
